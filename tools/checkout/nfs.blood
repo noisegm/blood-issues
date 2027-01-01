@@ -163,14 +163,26 @@ priv fn make_special(full: str, kind: u32, mode: u32) needs { Disk } fails { std
         let _ = Mac.mknod(at, 49152 + mode, 0)?
     } } catch {
         std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL },
-        // A Mac lets only root `mknod` a socket, but anyone listen on one,
-        // under a short path.
+        // A Mac lets only root mknod a socket. Bind it on the checkout's
+        // volume instead: renaming a socket from /tmp can cross devices.
         std.os.Errno { code } => {
             if kind != SOCK || code != std.os.EPERM { fail std.os.Errno { code } }
-            let short = "/tmp/checkout-${std.sys.Clock.wall().ns}"
-            let made = std.sys.Unix.listen(short, 1)?
-            std.sys.Net.close_quiet(move made)
-            std.sys.Fs.rename(short, full)?
+            if full.len() <= 103 {
+                let made = std.sys.Unix.listen(full, 1)?
+                std.sys.Net.close_quiet(move made)
+            } else {
+                // Shorten the directory for sockaddr_un and stage the socket
+                // beside its destination even when the basename is long.
+                let stamp = std.sys.Clock.wall().ns
+                let alias = "/tmp/checkout-$stamp"
+                std.sys.Fs.symlink(std.path.parent(full) ?? ".", alias)?
+                defer { let _ = try std.sys.Fs.remove(alias) }
+                let short = "$alias/.checkout-$stamp"
+                let made = std.sys.Unix.listen(short, 1)?
+                std.sys.Net.close_quiet(move made)
+                defer { let _ = try std.sys.Fs.remove(short) }
+                std.sys.Fs.rename(short, full)?
+            }
             set_mode(full, mode)?
         },
     }

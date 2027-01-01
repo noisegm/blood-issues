@@ -25,7 +25,7 @@ import {
 import { connect, createServer } from "node:net";
 import { join } from "node:path";
 import test from "node:test";
-import { BIN, lab } from "./lab.mjs";
+import { BIN, lab, mountTable } from "./lab.mjs";
 
 const u32 = (n) => {
   const b = Buffer.alloc(4);
@@ -477,20 +477,26 @@ test("Linux mounts NFSv4.0 and works in it like a folder", { skip: !asRoot }, as
   assert.ok(!mounted().includes(` ${at} nfs4 `));
 });
 
-test("one NFSv4 mount of @all holds every checkout", { skip: !asRoot }, async (t) => {
+const mac = process.platform === "darwin";
+test("one NFSv4 mount of @all holds every checkout", { skip: !asRoot && !mac }, async (t) => {
   const l = lab(t, { a: "one\n" });
-  // Only root may mount by NFS here: `mount` and `umount` that ask for it.
-  const bin = join(l.root, "bin");
-  mkdirSync(bin);
-  for (const name of ["mount", "umount"]) {
-    writeFileSync(join(bin, name), `#!/bin/sh\nexec sudo -n /usr/bin/${name} "$@"\n`);
-    chmodSync(join(bin, name), 0o755);
+  if (asRoot) {
+    // Only root may mount by NFS here: `mount` and `umount` that ask for it.
+    const bin = join(l.root, "bin");
+    mkdirSync(bin);
+    for (const name of ["mount", "umount"]) {
+      writeFileSync(join(bin, name), `#!/bin/sh\nexec sudo -n /usr/bin/${name} "$@"\n`);
+      chmodSync(join(bin, name), 0o755);
+    }
+    l.env.PATH = `${bin}:${process.env.PATH}`;
   }
-  l.env.PATH = `${bin}:${process.env.PATH}`;
   l.ok("new", ".", "--name", "first");
   l.ok("new", ".", "--name", "second");
   const at = join(l.root, "all");
-  const mounted = () => readFileSync("/proc/self/mounts", "utf8");
+  const mounted = () =>
+    mac
+      ? mountTable().includes(` on ${at} (nfs`)
+      : readFileSync("/proc/self/mounts", "utf8").includes(` ${at} nfs4 `);
   const until = async (ok, what) => {
     for (let k = 0; k < 200; k++) {
       if (ok()) return;
@@ -499,8 +505,15 @@ test("one NFSv4 mount of @all holds every checkout", { skip: !asRoot }, async (t
     assert.fail(what);
   };
   l.ok("mount", "@all", at);
-  t.after(() => spawnSync("sudo", ["-n", "/usr/bin/umount", "-f", "-l", at]));
-  assert.match(mounted(), new RegExp(` ${at} nfs4 `));
+  if (mac) {
+    l.cleanup.push(() => spawnSync("/sbin/umount", ["-f", at]));
+    const info = spawnSync("/usr/bin/nfsstat", ["-m", at], { encoding: "utf8" });
+    assert.equal(info.status, 0, info.stderr);
+    assert.match(info.stdout, /vers=4\.0/);
+  } else {
+    t.after(() => spawnSync("sudo", ["-n", "/usr/bin/umount", "-f", "-l", at]));
+  }
+  assert.ok(mounted());
   assert.deepEqual(readdirSync(at).sort(), ["first", "second"]);
   assert.equal(readFileSync(join(at, "first", "a"), "utf8"), "one\n");
   writeFileSync(join(at, "second", "a"), "two\n");
@@ -513,6 +526,6 @@ test("one NFSv4 mount of @all holds every checkout", { skip: !asRoot }, async (t
   l.ok("serve", "restart");
   assert.equal(readFileSync(join(at, "first", "a"), "utf8"), "one\n");
   l.ok("unmount", at);
-  assert.ok(!mounted().includes(` ${at} nfs4 `));
+  assert.ok(!mounted());
   assert.match(l.run("mount", "@all", at, "--proto", "fuse").stderr, /one NFSv4 mount/);
 });

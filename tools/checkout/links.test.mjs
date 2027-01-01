@@ -10,6 +10,7 @@ import { test } from "node:test";
 import { lab } from "./lab.mjs";
 
 const linux = process.platform === "linux";
+const mac = process.platform === "darwin";
 const sudo = (...args) => {
   const r = spawnSync("sudo", args, { encoding: "utf8", timeout: 30000 });
   assert.equal(r.status, 0, `${args.join(" ")}: ${r.stderr}`);
@@ -34,6 +35,12 @@ const WAYS = {
       .match(/NFSv4:\s+mount (.*) FOLDER/)[1]
       .split(" ");
     mkdirSync(at);
+    if (mac) {
+      const flags = `vers=4.0,tcp,soft,port=${l.port}`;
+      execFileSync("/sbin/mount_nfs", ["-o", flags, line.at(-1), at], { timeout: 30000 });
+      l.cleanup.push(() => spawnSync("/sbin/umount", ["-f", at]));
+      return;
+    }
     sudo("/bin/mount", ...line, at);
     l.cleanup.push(() => spawnSync("sudo", ["/bin/umount", "-f", "-l", at]));
   },
@@ -41,9 +48,12 @@ const WAYS = {
 };
 
 for (const [way, mount] of Object.entries(WAYS)) {
-  const skip = !linux && way !== "NFSv3";
+  const skip = !linux && way !== "NFSv3" && !(mac && way === "NFSv4.0");
   test(`hard links, pipes and sockets can be made by ${way}`, { skip }, async (t) => {
     const l = lab(t, { a: "one\n", keep: "as it was\n" });
+    // The client socket name fits sockaddr_un even when its checkout path
+    // does not. Run on an external volume to also exercise cross-device paths.
+    if (mac && way === "NFSv4.0") l.env.CHECKOUTS_DIR = join(l.root, "w".repeat(105));
     l.at = join(l.root, "m");
     l.read = (p) => readFileSync(join(l.at, p), "utf8");
     l.ok("new", ".", "--name", "c", "--copy");
@@ -81,6 +91,7 @@ for (const [way, mount] of Object.entries(WAYS)) {
     await new Promise((done, failed) => socket.once("error", failed).listen(at("s"), done));
     l.cleanup.push(() => socket.close());
     assert.ok(lstatSync(at("s")).isSocket());
+    if (mac) assert.ok(lstatSync(join(l.env.CHECKOUTS_DIR, "c", "s")).isSocket());
 
     // Neither is part of the work, and nothing that reads the files waits on one.
     assert.equal(l.ok("diff", "c"), "D\ta\nA\tb");
