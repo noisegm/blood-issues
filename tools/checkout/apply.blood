@@ -1,0 +1,262 @@
+namespace checkout
+
+/// Kept to the checkout: what a rule does not class as source. The issue ledger
+/// is one, since an agent's copy would overwrite what others wrote meanwhile.
+priv fn is_local(r: Record, path: str) -> bool { class_of(r.rules, path, false) != "source" }
+
+/// What was changed in the checkout, and how many changes stay there.
+pub fn Places.work_done(p: Places, r: Record) -> (str, Vec<Change>, u64) needs { Disk } fails { Refused } {
+    let repo = p.repo(r)
+    let now = p.snapshot(r)?
+    let out: Vec<Change> = []
+    let local: u64 = 0
+    for c in repo.changes(r.base, now)? { if is_local(r, c.path) { local += 1 } else { out.push(c.clone()) } }
+    (now, out, local)
+}
+
+/// Prints the changed lines of these changes.
+pub fn Places.patch(p: Places, r: Record, now: str, changes: Vec<Change>, binary: bool, color: bool) needs { Disk } fails { Refused } {
+    let args: Vec<str> = ["diff-tree", "-r", "-p", "--no-renames", if color { "--color=always" } else { "--no-color" }, "--no-ext-diff", "--no-textconv"]
+    if binary { args.push("--binary") }
+    args.push(r.base.clone())
+    args.push(now.clone())
+    args.push("--")
+    for c in changes { args.push(c.path.clone()) }
+    p.repo(r).show(args)?
+}
+
+pub struct Outcome {
+    /// Snapshot examined for this apply, including checkout-local files.
+    pub snapshot: str
+    /// Changes written to the folder, or that would be.
+    pub written: Vec<Change>
+    /// Both sides changed these. The checkout now holds them with markers.
+    pub marked: Vec<str>
+    /// Both sides changed these and lines cannot be merged.
+    pub clashing: Vec<str>
+}
+
+/// Merges what the checkout changed into its source folder. As `ovnfs apply`
+/// does, what merges is written, and a text file both sides changed gets
+/// conflict markers in the folder. With `atomic` nothing is written to the
+/// folder unless all of it merges, and the markers go in the checkout.
+pub fn Places.apply(p: Places, r: Record, dry: bool, force: bool, atomic: bool) -> Outcome needs { Disk } fails { Refused } {
+    // Two checkouts of one folder merge into it one after the other.
+    let lock = wait_turn(std.path.join(p.state, "apply.lock"))?
+    defer std.sys.Fs.close_quiet(move lock)
+    let record = r.clone()
+    if record.lazy && p.linked(record.source)?.is_some() { fail Refused { why: "${r.name} is a checkout on another machine; `checkout push ${r.name}` puts the changes there", exit: 1 } }
+    let mine = p.repo(record)
+    let done = p.work_done(record)?
+    let theirs = done.0
+    let still = marked(mine, done.1, record.unresolved)?
+    if !still.is_empty() { fail Refused { why: "conflict markers are left in ${std.text.join(still, ", ")}; resolve them in ${record.path} first", exit: 1 } }
+    for c in done.1 {
+        if c.before == "160000" || c.after == "160000" { fail Refused { why: "${c.path} is a repository of its own, which cannot be applied", exit: 1 } }
+    }
+    let out = Outcome { snapshot: theirs.clone(), written: [], marked: [], clashing: [] }
+    // What an earlier apply marked in the folder is left alone until settled.
+    let waiting: Vec<str> = []
+    for path in record.in_folder {
+        let file = std.path.join(record.source, path)
+        if kind_of(file) is .Some(_) && has_markers(read(file)?) { waiting.push(path.clone()) }
+    }
+    let changed = [c.clone() for c in done.1 if !waiting.contains(c.path)]
+    out.marked = waiting.clone()
+    if changed.is_empty() || (atomic && !waiting.is_empty()) { return out }
+
+    // The same paths as they are in the folder now, and nothing else.
+    let real = Repo { store: mine.store.clone(), tree: record.source.clone(), index: std.path.join(mine.store, "apply.index") }
+    let paths = [c.path.clone() for c in changed]
+    real.git(["read-tree", record.base.clone()])?
+    real.feed(["update-index", "-z", "--add", "--remove", "--replace", "--stdin"], paths)?
+    let folder_now = std.text.trim(real.git(["write-tree"])?)
+
+    let base = record.base.clone()
+    // The source index above includes every proposed path. If those paths
+    // still match the base, the filtered changes already describe the result.
+    // checkout-index only writes the paths passed to become, never local files.
+    let clean = folder_now == base
+    let wanted = if clean { theirs.clone() } else {
+        real.with(base, [(c.path.clone(), c.after.clone(), c.blob.clone()) for c in changed])?
+    }
+    let merged: (str, Vec<str>) = if clean { real.require_merge_git()?; (wanted.clone(), []) } else { real.merge(base, folder_now, wanted)? }
+    let texts: Vec<str> = []
+    let stuck: Vec<str> = []
+    let mixed: Vec<Change> = []
+    if !merged.1.is_empty() {
+        let seen = real.changes(base, folder_now)?
+        mixed = real.changes(base, merged.0)?
+        for path in merged.1 {
+            if texts.contains(path) || stuck.contains(path) { continue }
+            let text = real.text_at(mixed, path)?
+            // Text that is not UTF-8 would not survive being written back.
+            if text is .Some(t) && has_markers(t) && !t.contains("\u{FFFD}") { texts.push(path.clone()) } else { stuck.push(path.clone()) }
+        }
+        if force {
+            // The checkout's version of these wins.
+            base = real.with(base, [(c.path.clone(), c.after.clone(), c.blob.clone()) for c in seen if stuck.contains(c.path)])?
+            merged = real.merge(base, folder_now, wanted)?
+            mixed = real.changes(base, merged.0)?
+            stuck = []
+        }
+        for path in texts { out.marked.push(path.clone()) }
+        out.clashing = stuck.clone()
+        if atomic && (!texts.is_empty() || !stuck.is_empty()) {
+            if !texts.is_empty() && !dry {
+                // They are settled in the checkout, against the folder as it is now.
+                for path in texts {
+                    let text = real.text_at(mixed, path)? ?? continue
+                    write_through(std.path.join(record.path, path), relabel(text))?
+                }
+                record.base = real.with(record.base, [(c.path.clone(), c.after.clone(), c.blob.clone()) for c in seen if texts.contains(c.path)])?
+                record.unresolved = texts.clone()
+                p.save(record)?
+            }
+            return out
+        }
+    }
+
+    out.written = if clean { changed.clone() } else {
+        [c.clone() for c in real.changes(folder_now, merged.0)? if !stuck.contains(c.path)]
+    }
+    real.check_room(out.written)?
+    if dry { return out }
+    let went = try real.become(out.written, merged.0)
+    if went is .Err(e) { fail Refused { why: "stopped part way through writing to ${record.source}: ${e.why}. The files as they were are in tree $folder_now of ${real.store}" } }
+    for path in texts {
+        let text = real.text_at(mixed, path)? ?? continue
+        write_through(std.path.join(record.source, path), relabel(text, "folder", "checkout ${record.name}"))?
+    }
+    // What the folder took is what a later apply merges against. What could not
+    // be merged keeps its old base, to be reported again.
+    record.base = if stuck.is_empty() { theirs.clone() } else { real.with(record.base, [(c.path.clone(), c.after.clone(), c.blob.clone()) for c in changed if !stuck.contains(c.path)])? }
+    record.unresolved = []
+    record.in_folder = waiting.clone()
+    for path in texts { record.in_folder.push(path.clone()) }
+    p.save(record)?
+    p.note("apply", record.name, record.source)?
+    out
+}
+
+/// Writes these changes to the folder, which makes it what `tree` holds.
+pub fn Repo.become(r: Repo, changes: Vec<Change>, tree: str) needs { Disk } fails { Refused } {
+    r.check_room(changes)?
+    for c in changes { if c.kind == "D" { r.take_away(c.path)? } }
+    r.git(["read-tree", tree.clone()])?
+    let put = [c.path.clone() for c in changes if c.kind != "D"]
+    if !put.is_empty() { let _ = r.feed(["checkout-index", "-f", "-q", "-z", "--stdin"], put)? }
+}
+
+/// Whether `git version` says 2.50 or newer.
+priv fn merges_by_name(version: str) -> bool {
+    let words = std.text.split(version, " ")
+    if words.len() < 3 { return false }
+    let numbers = std.text.split(words[2], ".")
+    if numbers.len() < 2 { return false }
+    let major = std.num.parse_u64(numbers[0]) ?? 0
+    let minor = std.num.parse_u64(numbers[1]) ?? 0
+    major > 2 || (major == 2 && minor >= 50)
+}
+
+priv fn Repo.require_merge_git(r: Repo) needs { Disk } fails { Refused } {
+    // Older versions ignore `merge.renames` here, and would carry an edit made in
+    // the folder over to the name that the checkout gave the file.
+    let version = std.text.trim(r.git(["version"])?)
+    if !merges_by_name(version) { fail Refused { why: "apply needs Git 2.50 or newer, and this is $version" } }
+}
+
+/// Merges two trees: the result, and the paths that conflict.
+pub fn Repo.merge(r: Repo, base: str, folder_side: str, checkout_side: str) -> (str, Vec<str>) needs { Disk } fails { Refused } {
+    r.require_merge_git()?
+    let done = r.try_git(["merge-tree", "--write-tree", "-z", "--name-only", "--no-messages", "--merge-base=$base", folder_side.clone(), checkout_side.clone()])?
+    let parts = items(done.1)
+    if done.0 > 1 || parts.is_empty() { fail Refused { why: "git merge-tree: ${std.text.trim(done.2)}" } }
+    let clashes: Vec<str> = []
+    for k in 1..parts.len() { clashes.push(parts[k].clone()) }
+    (parts[0].clone(), clashes)
+}
+
+/// `tree` with these paths set to a mode and blob, or removed at mode 000000.
+pub fn Repo.with(r: Repo, tree: str, entries: Vec<(str, str, str)>) -> str needs { Disk } fails { Refused } {
+    r.git(["read-tree", tree.clone()])?
+    // Removals first, so that a folder can take the place of a file.
+    let lines: Vec<str> = []
+    for e in entries { if e.1 == "000000" { lines.push("0 0000000000000000000000000000000000000000\t${e.0}") } }
+    for e in entries { if e.1 != "000000" { lines.push("${e.1} ${e.2}\t${e.0}") } }
+    r.feed(["update-index", "-z", "--add", "--replace", "--index-info"], lines)?
+    std.text.trim(r.git(["write-tree"])?)
+}
+
+pub fn Repo.text_at(r: Repo, changed: Vec<Change>, path: str) -> Option<str> needs { Disk } fails { Refused } {
+    for c in changed {
+        if c.path == path && c.kind != "D" && c.after != "120000" { return .Some(r.git(["cat-file", "blob", c.blob.clone()])?) }
+    }
+    .None
+}
+
+/// Conflict markers as git writes them: all three, in order, at line starts.
+pub fn has_markers(text: str) -> bool {
+    let step: u64 = 0
+    for line in std.text.lines(text) {
+        if step == 0 && line.starts_with("<<<<<<< ") { step = 1 }
+        else if step == 1 && line == "=======" { step = 2 }
+        else if step == 2 && line.starts_with(">>>>>>> ") { return true }
+    }
+    false
+}
+
+/// Names the two sides instead of giving their ids.
+pub fn relabel(text: str, ours: str = "folder", theirs: str = "checkout") -> str {
+    let out: Vec<str> = []
+    for line in std.text.split(text, "\n") {
+        out.push(if line.starts_with("<<<<<<< ") { "<<<<<<< $ours" } else if line.starts_with(">>>>>>> ") { ">>>>>>> $theirs" } else { line.clone() })
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn marked(r: Repo, changed: Vec<Change>, before: Vec<str>) -> Vec<str> needs { Disk } fails { Refused } {
+    let out: Vec<str> = []
+    for path in before { if r.text_at(changed, path)? is .Some(t) && has_markers(t) { out.push(path.clone()) } }
+    out
+}
+
+/// Refuses before anything is written if a file would have to replace
+/// something git does not know of, such as an ignored folder or a link.
+pub fn Repo.check_room(r: Repo, changes: Vec<Change>) needs { Disk } fails { Refused } {
+    let leaving = [c.path.clone() for c in changes if c.kind == "D"]
+    for c in changes {
+        if c.kind == "D" { continue }
+        if kind_of(std.path.join(r.tree, c.path)) is .Some(k) && k is .Dir { fail Refused { why: "${c.path} is a folder in ${r.tree}, and a file in the checkout", exit: 1 } }
+        let above = std.path.parent(c.path) ?? ""
+        while !above.is_empty() {
+            if kind_of(std.path.join(r.tree, above)) is .Some(k) {
+                if !(k is .Dir) && !leaving.contains(above) { fail Refused { why: "$above is not a folder in ${r.tree}, and ${c.path} belongs inside it", exit: 1 } }
+            }
+            above = std.path.parent(above) ?? ""
+        }
+    }
+}
+
+/// Removes a file, and the folders that leaves empty.
+priv fn Repo.take_away(r: Repo, path: str) needs { Disk } fails { Refused } {
+    let full = std.path.join(r.tree, path)
+    try { std.sys.Fs.remove(full)? } catch { std.sys.IoError { kind, .. } => if !(kind is .NotFound) { fail Refused { why: "cannot remove $full: ${kind.message()}" } } }
+    let above = std.path.parent(path) ?? ""
+    while !above.is_empty() {
+        let dir = std.path.join(r.tree, above)
+        let left = try std.sys.Fs.list(dir)
+        if left is .Ok(found) && found.is_empty() { let _ = try std.sys.Fs.remove(dir) } else { return }
+        above = std.path.parent(above) ?? ""
+    }
+}
+
+/// Writes a file in the checkout, keeping its mode.
+pub fn write_through(path: str, text: str) needs { Disk } fails { Refused } {
+    try {
+        let fd = std.sys.Fs.open(path, .WriteOnlyNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, 0)?
+        std.sys.Fs.write_all(fd, text)?
+    } catch { std.sys.IoError { kind, .. } => fail Refused { why: "cannot write $path: ${kind.message()}" } }
+}
