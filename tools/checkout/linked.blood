@@ -237,7 +237,7 @@ priv fn Places.answer_grep(p: Places, name: str, flags: str, pattern: str, clien
     let args: Vec<str> = ["--git-dir=${repo.store}", "grep", "--no-color", "--full-name", "-I", "-l", "-z", if flags.contains("F") { "-F" } else { "-P" }]
     if flags.contains("i") { args.push("-i") }
     for a in ["-e", text.clone(), SENT, "--"] { args.push(a.clone()) }
-    let done = call(args, "", "", false)?
+    let done = git_grep(args)?
     if done.0 > 1 { return }
     let answer: str = ""
     for found in items(done.1) {

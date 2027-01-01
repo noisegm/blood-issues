@@ -1306,6 +1306,12 @@ for (const tool of ["launchctl", "systemctl"]) {
       s.told().join("\n"),
       tool === "launchctl" ? /^bootstrap gui\/\d+ / : /--user enable --now/,
     );
+    if (tool === "systemctl") {
+      // The manager may not look in this home, so it is told the file itself.
+      assert.ok(s.told().includes(`--user enable --now ${file}`), s.told().join("\n"));
+      assert.ok(unit.includes(`"HOME=${join(l.root, "home")}"`), unit);
+      assert.ok(unit.includes(`"XDG_CONFIG_HOME=${join(l.root, "home", ".config")}"`), unit);
+    }
 
     // Run what the unit says, as the system would.
     const words =
@@ -1356,6 +1362,15 @@ test(
     const file = l.ok("serve", "install").split(", by ")[1];
     l.cleanup.push(() => l.run("serve", "uninstall"));
     const unit = file.split("/").pop();
+    const listed = () => systemctl("list-unit-files", "--no-legend", unit);
+    // Installed over itself, and again after it was taken out: the manager may
+    // know the file only by the link `enable` made.
+    assert.match(listed(), /enabled/);
+    l.ok("serve", "install");
+    l.ok("serve", "uninstall");
+    assert.equal(listed(), "", "serve uninstall left the unit known");
+    l.ok("serve", "install");
+    assert.match(listed(), /enabled/);
     const keeper = () => Number(systemctl("show", "-p", "MainPID", "--value", unit));
     await until("systemd did not start the watcher", keeper);
 
@@ -1378,6 +1393,29 @@ test(
     rmSync(l.env.CHECKOUTS_STATE, { recursive: true, force: true });
     await until("the unit is still there", () => !existsSync(file));
     await until("the watcher is still running", () => systemctl("is-active", unit) !== "active");
+    await until("the unit is still known", () => listed() === "");
+  },
+);
+
+test(
+  "serve install works where HOME is a link to the systemd manager's home",
+  { skip: !hasSystemd },
+  (t) => {
+    const l = lab(t, { a: "1\n" });
+    const systemctl = (...a) =>
+      spawnSync("systemctl", ["--user", ...a], { encoding: "utf8" }).stdout.trim();
+    const link = join(l.root, "linked");
+    symlinkSync(systemctl("show-environment").match(/^HOME=(.*)$/m)[1], link);
+    l.env.HOME = link;
+    l.cleanup.push(() => l.run("serve", "uninstall"));
+    const file = l.ok("serve", "install").split(", by ")[1];
+    const unit = file.split("/").pop();
+    assert.equal(systemctl("is-enabled", unit), "enabled");
+    assert.equal(systemctl("is-active", unit), "active");
+    l.ok("serve", "install");
+    l.ok("serve", "uninstall");
+    assert.equal(systemctl("list-unit-files", "--no-legend", unit), "");
+    assert.ok(!existsSync(file));
   },
 );
 
@@ -1646,6 +1684,24 @@ test("repeated opens notice tracked edits, rules and newly untracked files", nee
     execFileSync("git", ["-C", staged, "show", ":d/new"], { encoding: "utf8" }),
     "untracked\n",
   );
+});
+
+test("a change of equal size in the second the index was written in is not missed", needsNfs, async (t) => {
+  const l = lab(t, { "d/a": "base\n", other: "same\n" });
+  const next = async () => {
+    const second = Math.floor(Date.now() / 1000);
+    while (Math.floor(Date.now() / 1000) === second) await new Promise((r) => setTimeout(r, 5));
+  };
+  await next();
+  l.put("d/a", "one!\n");
+  l.git("add", "d/a");
+  l.put("d/a", "two!\n");
+  const same = Math.floor(statSync(join(l.src, "d/a")).mtimeMs / 1000);
+  assert.equal(Math.floor(statSync(join(l.src, ".git/index")).mtimeMs / 1000), same);
+  // The private index is written in another second.
+  await next();
+  l.ok("new", ".", "--name", "c", "--lazy");
+  assert.equal(readFileSync(join(l.work, "d/a"), "utf8"), "two!\n");
 });
 
 test("a YAML secret predicate stays distinct from a literal checkout rule", needsNfs, (t) => {

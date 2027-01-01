@@ -222,17 +222,17 @@ priv fn line_matches(s: Search, root: str, store: str, tree: str) -> Vec<Found> 
     args.push(if wire && !s.fixed { "(*UCP)${s.pattern}" } else { s.pattern.clone() })
     if !tree.is_empty() { args.push(tree.clone()) }
     args.push("--")
-    let done = call(args, "", "", false)?
+    let done = git_grep(args)?
     // Only retry pattern compilation failures. Leave Git and I/O errors visible.
     if wire && !s.fixed && done.0 > 1 && done.2.contains("-e option,") {
         if done.2.contains("parenthes") {
             args[pattern] = "(*UCP)${escape_groups(s.pattern)}"
-            done = call(args, "", "", false)?
+            done = git_grep(args)?
         }
         if done.0 > 1 && done.2.contains("-e option,") {
             args[engine] = "-F"
             args[pattern] = s.pattern.clone()
-            done = call(args, "", "", false)?
+            done = git_grep(args)?
         }
     }
     if done.0 > 1 { fail Refused { why: "git grep: ${std.text.trim(done.2)}" } }
@@ -255,7 +255,7 @@ priv fn line_matches(s: Search, root: str, store: str, tree: str) -> Vec<Found> 
         for m in out { if s.max_file_size > 0 || m.text.len() > s.max_columns { wide = true; break } }
         if wide {
             args[engine - 1] = "--only-matching"
-            let spans = call(args, "", "", false)?
+            let spans = git_grep(args)?
             let i: u64 = 0
             for row in std.text.split(spans.1, "\n") {
                 let f = std.text.split(row, "\0")

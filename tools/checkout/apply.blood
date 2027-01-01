@@ -32,6 +32,32 @@ pub fn index_key(store: str) -> Option<str> needs { Disk } {
     .Some(hex(std.crypto.sha256(data.view_of())[0..32]))
 }
 
+/// Now, as the filesystem stamps a change. Linux stamps files from a clock
+/// that moves in ticks of some milliseconds, behind the wall clock: an edit
+/// made after a wall time was read could carry an earlier one and be missed.
+/// So this waits for the next tick. What was changed before the call is older
+/// than what it gives, and what is changed after is not. Where the clock is
+/// too coarse to wait for, or there is no stamp, more is taken for changed.
+pub fn Repo.file_time(repo: Repo) -> i64 needs { Disk } {
+    let mark = std.path.join(repo.store, "checked")
+    let first = stamped(mark)
+    if first == 0 { return 0 }
+    for _i in 0..20 {
+        let now = stamped(mark)
+        if now != first { return now }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    first
+}
+
+/// Writes the file, and gives the time the filesystem puts on that.
+priv fn stamped(mark: str) -> i64 needs { Disk } {
+    let wrote = try std.sys.Fs.write(mark, [10u8])
+    if wrote is .Err(_) { return 0 }
+    let s = try std.sys.Fs.lstat(mark)
+    if s is .Ok(found) { found.changed.ns } else { 0 }
+}
+
 priv fn reviewed(repo: Repo, base: str, file: str) -> Option<Review> needs { Disk } fails { Refused } {
     let .Ok(text) = try read(file) else { return .None }
     let .Ok(last) = try std.json.decode<Review>(text) else { return .None }
@@ -93,7 +119,7 @@ priv fn Repo.review_dirty(repo: Repo, since: i64) -> bool needs { Disk } fails {
         if !row.starts_with("H ") { dirty = true; continue }
         let path = row[2..row.len()].clone()
         let .Ok(st) = try std.sys.Fs.lstat(std.path.join(repo.tree, path)) else { dirty = true; continue }
-        if st.changed.ns <= since { continue }
+        if st.changed.ns < since { continue }
         dirty = true
         if st.modified.ns < since && st.kind is .File { refresh.push(path) }
     }
@@ -157,7 +183,7 @@ pub fn Places.work_done(p: Places, r: Record, patch: bool = false, mounted: bool
     let file = std.path.join(repo.store, "review.json")
     let copied = !r.lazy && r.nested.is_empty()
     let prior: Option<Review> = if copied || mounted { reviewed(repo, r.base, file)? } else { .None }
-    let checked = now_ns()
+    let checked = repo.file_time()
     let updated: Option<str> = .None
     let combined: Option<str> = .None
     let watch: Vec<str> = []

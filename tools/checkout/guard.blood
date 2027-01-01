@@ -117,7 +117,10 @@ priv fn Places.unit_text(p: Places, launchd: bool) -> str needs { Disk } fails {
     let log = std.path.join(p.serve_dir(), "keeper.log")
     if !launchd {
         let run = std.text.join([quoted(w).replace("$", "$$") for w in words], " ")
-        return "[Unit]\nDescription=Keeps the checkout server running\n\n[Service]\nExecStart=$run\nEnvironment=${quoted("PATH=$path")}\nRestart=always\n# The server it starts is not part of it, and stays when it stops.\nKillMode=process\n\n[Install]\nWantedBy=default.target\n"
+        // The manager may have a different home from the command installing
+        // the watcher. The watcher must remove the same unit on state loss.
+        let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+        return "[Unit]\nDescription=Keeps the checkout server running\n\n[Service]\nExecStart=$run\nEnvironment=${quoted("PATH=$path")} ${quoted("HOME=$home")} ${quoted("XDG_CONFIG_HOME=$config")}\nRestart=always\n# The server it starts is not part of it, and stays when it stops.\nKillMode=process\n\n[Install]\nWantedBy=default.target\n"
     }
     let args = std.text.join(["    <string>${xml(w)}</string>\n" for w in words], "")
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>local.${unit_name(p.state)}</string>\n  <key>ProgramArguments</key>\n  <array>\n$args  </array>\n  <key>EnvironmentVariables</key>\n  <dict><key>PATH</key><string>${xml(path)}</string><key>HOME</key><string>${xml(home)}</string></dict>\n  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n  <key>AbandonProcessGroup</key><true/>\n  <key>StandardErrorPath</key><string>${xml(log)}</string>\n</dict>\n</plist>\n"
@@ -130,6 +133,17 @@ priv fn told(words: Vec<str>) needs { Disk } fails { Refused } {
 /// Whether `serve install` was asked for.
 pub fn Places.kept(p: Places) -> bool needs { Disk } fails { Refused } {
     kind_of(unit_file(p.state, on_path("launchctl"))?).is_some()
+}
+
+/// What `systemctl enable` is given. A manager with another home does not know
+/// the unit by name, so it is told the file. One that already reads that very
+/// file is told the name: behind a link, `enable` takes the path for a second
+/// unit and refuses it.
+priv fn enabled_as(unit: str, file: str) -> str needs { Disk } {
+    let found = run_for(["systemctl", "--user", "show", "--property=FragmentPath", "--value", unit.clone()]) ?? ""
+    let .Ok(theirs) = try std.sys.Fs.resolve(found) else { return file.clone() }
+    let .Ok(ours) = try std.sys.Fs.resolve(file) else { return file.clone() }
+    if theirs == ours { unit } else { file.clone() }
 }
 
 /// `serve install`: only ever when asked for.
@@ -148,7 +162,7 @@ pub fn Places.install_keeper(p: Places) -> str needs { Disk } fails { Refused, s
         told(["launchctl", "bootstrap", "gui/${Mac.getuid()}", file.clone()])?
     } else {
         told(["systemctl", "--user", "daemon-reload"])?
-        told(["systemctl", "--user", "enable", "--now", "${unit_name(p.state)}.service"])?
+        told(["systemctl", "--user", "enable", "--now", enabled_as("${unit_name(p.state)}.service", file.clone())])?
         if again { told(["systemctl", "--user", "restart", "${unit_name(p.state)}.service"])? }
     }
     file

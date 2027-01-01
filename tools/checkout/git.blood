@@ -52,7 +52,20 @@ priv fn git_command(args: Vec<str>, index: str, stdin: str, show: bool) -> std.s
 
 /// Run Git with an optional file-backed stdin and optionally inherit stdout.
 pub fn call(args: Vec<str>, index: str, stdin: str, show: bool) -> (i32, str, str) needs { Disk } fails { Refused } {
-    let cmd = git_command(args, index, stdin, show)
+    ran(git_command(args, index, stdin, show))?
+}
+
+/// `git grep`. Git takes files for UTF-8 only where the locale says so, and
+/// what starts us may have none. What is found does not depend on that.
+pub fn git_grep(args: Vec<str>) -> (i32, str, str) needs { Disk } fails { Refused } {
+    let cmd = git_command(args, "", "", false)
+    let env = [v.clone() for v in cmd.env ?? [] if !v.starts_with("LC_ALL=")]
+    env.push("LC_ALL=C.UTF-8")
+    cmd.env = .Some(env)
+    ran(cmd)?
+}
+
+priv fn ran(cmd: std.sys.Command) -> (i32, str, str) needs { Disk } fails { Refused } {
     try {
         let done = std.sys.Process.run_status(cmd)?
         let code: i32 = match done.status { .Code { code } => code.to_i32(), .Signal { number } => 128 + number.to_i32(), .Unknown => 255 }
@@ -262,17 +275,26 @@ priv fn copy(from: str, to: str) needs { Disk } fails { Refused } {
 /// takes seconds, to a process that outlives us.
 pub fn discard(work: str, path: str) needs { Disk } fails { Refused, std.sys.IoError } {
     zfs_release(path)?
-    if kind_of(path) is .None { return }
-    retire_tree(work, path)?
+    // One that was only a mount leaves no folder here.
+    if kind_of(work) is .None { return }
+    if kind_of(path) is .None { clear_removed(work)? } else { retire_tree(work, path)? }
 }
 
-/// Detach atomically on the same volume. Give the detached process only
-/// that unique name, never a wildcard or a name an agent will reuse.
+/// Detach atomically on the same volume, to a name no agent will reuse.
 pub fn retire_tree(parent: str, path: str) needs { Disk } fails { std.sys.IoError } {
-    let trash = join(parent, "$REMOVED${Mac.getpid()}-${now_ns()}")
-    std.sys.Fs.rename(path, trash)?
+    std.sys.Fs.rename(path, join(parent, "$REMOVED${Mac.getpid()}-${now_ns()}"))?
+    clear_removed(parent)?
+}
+
+/// Leaves what `retire_tree` set aside in `parent` to a detached process, also
+/// what an earlier one was cut off from. That gets each name, never a wildcard.
+priv fn clear_removed(parent: str) needs { Disk } fails { std.sys.IoError } {
+    let trash = [join(parent, e.name) for e in std.sys.Fs.list(parent)? if is_removed(e.name)]
+    if trash.is_empty() { return }
     let cmd = std.sys.command("/bin/rm")
-    for a in ["-rf", "--", trash.clone()] { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, "-rf")
+    std.sys.arg(mut cmd, "--")
+    for t in trash { std.sys.arg(mut cmd, t) }
     let started = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })
     match started {
         .Err(_) => {},
@@ -285,8 +307,20 @@ pub fn retire_tree(parent: str, path: str) needs { Disk } fails { std.sys.IoErro
             },
         },
     }
-    std.sys.Fs.remove_tree(trash)?
+    for t in trash { std.sys.Fs.remove_tree(t)? }
 }
 
 /// No checkout can have such a name.
 priv const REMOVED: str = ".removed-"
+
+/// Is this a name that `retire_tree` gives?
+priv fn is_removed(name: str) -> bool {
+    if !name.starts_with(REMOVED) || name.len() == REMOVED.len() { return false }
+    for c in name[REMOVED.len()..name.len()].chars() { if c != '-' && (c < '0' || c > '9') { return false } }
+    true
+}
+
+test "only names of our own are taken for what a deletion left" {
+    assert(is_removed(".removed-1") && is_removed(".removed-412-1798819916516723000"))
+    assert(!is_removed(".removed-") && !is_removed(".removed-notes") && !is_removed("removed-1") && !is_removed("c"))
+}

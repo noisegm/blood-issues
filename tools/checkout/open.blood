@@ -688,6 +688,12 @@ priv fn Places.fill(p: Places, r: Record, w: Wish, dirs: Vec<str>, origin: Optio
     // A small index can be read once and written to two independent
     // stores. Avoid recursively cloning the metadata of a whole Git dir.
     let fresh = indexed && inventory.is_some() && listed && !w.files_only && w.commits_from.is_empty()
+    // Git reads a file again that was changed in the second its index was
+    // written in, or later. So a copy is as old as the index itself: with a
+    // newer one, a change of equal size in that second would not be seen.
+    let written = if fresh {
+        try { std.sys.Fs.lstat(index)?.modified } catch { std.sys.IoError { kind, .. } => fail Refused { why: "cannot read $index: ${kind.message()}" } }
+    } else { std.sys.Clock.wall() }
     let bytes: Vec<u8> = if fresh {
         try { std.sys.Fs.read(index)? } catch { std.sys.IoError { kind, .. } => fail Refused { why: "cannot read $index: ${kind.message()}" } }
     } else { [] }
@@ -698,6 +704,7 @@ priv fn Places.fill(p: Places, r: Record, w: Wish, dirs: Vec<str>, origin: Optio
             initial_file("$store/info/exclude", ignored)?
             initial_file("$store/objects/info/alternates", "$objects\n")?
             initial_file("$store/index", bytes)?
+            try { std.sys.Fs.set_times("$store/index", .At(written), .At(written))? } catch { std.sys.IoError { kind, .. } => fail Refused { why: "cannot write $store/index: ${kind.message()}" } }
             if store == theirs { carry_config(record.source, "$store/config", common)? }
             else { initial_file("$store/HEAD", "ref: refs/heads/main\n")? }
             continue
@@ -755,7 +762,7 @@ priv fn Places.fill(p: Places, r: Record, w: Wish, dirs: Vec<str>, origin: Optio
         // The mounted lower layer has no destination files yet. Verify
         // the source against the private index before reusing a known tree.
         if inventory is .Some(scan) {
-            prepared = p.verified_tree(from, record.source, scan, now_ns(), head_tree)? ?? ""
+            prepared = p.verified_tree(from, record.source, scan, ours.file_time(), head_tree)? ?? ""
             untracked_sidecars = !prepared.is_empty() && !scan.entries.contains("\t._") && !scan.entries.contains("/._")
         }
         if prepared.is_empty() {
@@ -813,7 +820,7 @@ priv fn Places.fill(p: Places, r: Record, w: Wish, dirs: Vec<str>, origin: Optio
             wanted.push(path.clone())
         }
         if !whole { files = wanted.len() }
-        copying = now_ns()
+        copying = ours.file_time()
         let backend = if w.how == "auto" && !small { "" } else { w.how.clone() }
         clone_with(backend, [ (std.path.join(record.source, path), std.path.join(record.path, path)) for path in wanted ])?
         // A snapshot holds secrets and environments too. Out goes all that is
@@ -871,7 +878,7 @@ priv fn Places.fill(p: Places, r: Record, w: Wish, dirs: Vec<str>, origin: Optio
         else { write(std.path.join(theirs, "packed-refs"), refs)? }
     }
     record.start = head.clone()
-    let checked = now_ns()
+    let checked = ours.file_time()
     let complete = reuse_listing && !whole && wanted.len() == known.len() && !wanted.is_empty() &&
         caches == 0 && w.take.is_empty() && w.with.is_empty() && inside.is_empty()
     if complete && small && w.inventory is .Some(scan) {

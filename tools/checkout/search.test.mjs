@@ -38,6 +38,18 @@ test("grep returns ovnfs context, limits and byte windows with character columns
   assert.equal(match.text, "...abcde...");
 });
 
+test("what grep finds does not depend on the caller's locale", t => {
+  const l = sample(t);
+  const found = [undefined, "C", "en_US.UTF-8"].map(locale => {
+    for (const name of ["LANG", "LC_CTYPE", "LC_ALL"]) delete l.env[name];
+    if (locale) l.env.LC_ALL = locale;
+    return JSON.parse(l.ok("--json", "grep", "\\d+")).matches.map(m => [m.line, m.column]);
+  });
+  assert.deepEqual(found[0].map(m => m[0]), [1,6]);
+  assert.deepEqual(found[1], found[0]);
+  assert.deepEqual(found[2], found[0]);
+});
+
 test("glob reports entry kinds, limits and optional metadata without changing native JSON", t => {
   const l = sample(t);
   const glob = (...args) => JSON.parse(l.ok("--json", "glob", "*", ...args));
