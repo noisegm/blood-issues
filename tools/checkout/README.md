@@ -761,10 +761,15 @@ line) it also needs `.sig`, made by
 The build is checked, run once to ask its version, and put in place of this one
 only if newer. Nothing here publishes a build.
 
-`subscribe` prints each event from the moment it starts until Ctrl-C: `new`,
-`fork`, `snap`, `drop`, `apply`, `rm`, `send`, `pull` and `push`. No server is needed
-for this: the commands append to `events.jsonl` beside the records, and it follows
-that file. Checkouts go to `~/agent-checkouts` and records to
+`subscribe` follows checkout events from the moment it starts until Ctrl-C.
+Each JSON line contains an `event` object. Opening a checkout emits
+`created`, and saving a snapshot emits `snapshotted` followed by `hashed`
+with the tree ID. A real apply also saves a snapshot. Removal emits
+`removed`. Blood computes the tree immediately, so a fork can report the
+hash before it reports the new checkout. Use `CHECKOUTS_JSON=native`
+or `ctl subscribe` for the earlier event format and Blood-specific actions.
+
+Checkouts go to `~/agent-checkouts` and records to
 `~/.local/state/checkouts`. `--mount` and `--state` change that, then
 `CHECKOUTS_DIR` and `CHECKOUTS_STATE`, then `OVNFS_MOUNT` and `OVNFS_STATE`, then `mount:` and `state:` lines in
 `~/.config/checkouts/settings`, in that order. `version` prints the version and

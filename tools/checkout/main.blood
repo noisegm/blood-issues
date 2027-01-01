@@ -202,7 +202,7 @@ priv fn run(c: Cli) -> u8 needs { Disk, std.sys.Stdio, std.sys.Signals, std.sys.
         .Smb { what, listen, wanted } => p.smb(what, listen, wanted)?,
         .Unmount { dir } => p.unmount(dir)?,
         .Ticket { what } => say(p.client_command(what)?)?,
-        .Subscribe => p.subscribe()?,
+        .Subscribe => p.subscribe(wire_mode())?,
         .Share { checkout, to, rw, kernel } => {
             let _ = p.record(checkout)?
             match to {

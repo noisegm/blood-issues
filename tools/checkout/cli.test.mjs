@@ -456,7 +456,10 @@ test("commits made in a checkout land on a branch, and the folder stays as it is
   inside(l.work, "add", "b");
   inside(l.work, "commit", "-qm", "rest");
   l.ok("apply", "c", "--branch", "x");
-  assert.match(l.run("rm", "c").stderr, /snapshot/, "what landed counts as saved");
+  const removed = l.run("rm", "c");
+  assert.equal(removed.status, 0, "what landed counts as saved");
+  assert.equal(removed.stderr, "");
+  assert.ok(JSON.parse(l.ok("--json", "ls")).snapshots.some(s => s.id === "s1" && s.checkout === "c"));
 });
 
 test("a commit with a secret does not land, even if a later one takes it out", (t) => {
@@ -904,6 +907,7 @@ test("run --on runs the command on another machine and leaves nothing there", (t
 
 test("subscribe prints what happens, one JSON line each, until interrupted", async (t) => {
   const l = lab(t, { a: "1\n" });
+  l.env.CHECKOUTS_JSON = "native";
   l.ok("new", ".", "--name", "before");
   const child = spawn(BIN, ["subscribe"], { cwd: l.src, env: l.env });
   t.after(() => child.kill("SIGKILL"));
@@ -930,6 +934,36 @@ test("subscribe prints what happens, one JSON line each, until interrupted", asy
   assert.match(lines()[0].at, /^\d{4}-/);
   child.kill("SIGINT");
   assert.equal(await new Promise((r) => child.on("exit", r)), 0);
+});
+
+test("subscribe emits ovnfs creation, snapshot, hash and removal payloads", async (t) => {
+  const l = lab(t, { a: "one\n" });
+  l.ok("new", ".", "--name", "before", "--copy");
+  const child = spawn(BIN, ["subscribe"], { cwd: l.src, env: l.env });
+  t.after(() => child.kill("SIGKILL"));
+  let output = "";
+  child.stdout.on("data", d => output += d);
+  const events = () => output.split("\n").slice(0, -1).map(line => JSON.parse(line).event);
+  await settled(() => {
+    if (!output) l.ok("snap", "before");
+    return output !== "";
+  });
+  const created = JSON.parse(l.ok("--json", "new", ".", "--name", "c", "--copy")).checkout;
+  l.edit("a", "two\n");
+  const snapshot = JSON.parse(l.ok("--json", "apply", "c")).snapshot;
+  l.ok("rm", "c");
+  await settled(() => events().some(e => e.removed?.name === "c"));
+  const { tree, ...frozen } = snapshot;
+  assert.match(tree, /^[a-f0-9]{40}$/);
+  assert.deepEqual(events().filter(e => !Object.values(e)[0].snapshot ||
+    Object.values(e)[0].snapshot.checkout === "c"), [
+    { created: { checkout: created } },
+    { snapshotted: { snapshot: frozen } },
+    { hashed: { snapshot } },
+    { removed: { name: "c" } },
+  ]);
+  child.kill("SIGINT");
+  assert.equal(await new Promise(resolve => child.on("exit", resolve)), 0);
 });
 
 test("the folders come from an option, the environment, or the settings file", (t) => {

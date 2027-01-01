@@ -79,3 +79,14 @@ test("full plan JSON agrees with ovnfs across repository and rule changes", {
   l.git("-C", "inner", "commit", "-qm", "nested");
   compare(".", "--rule", "local local/", "--rule", "hidden hid/", "--rule", "cache cached/");
 });
+
+test("named plans report the source directory while measuring checkout edits", t => {
+  const l = lab(t, { a: "old" });
+  l.ok("new", ".", "--name", "c", "--copy");
+  l.edit("a", "changed");
+  const plan = JSON.parse(l.ok("--json", "plan", "c"));
+  assert.equal(plan.root, l.src);
+  assert.deepEqual(plan.source, {files: 1, bytes: 7, paths: ["a"]});
+  assert.equal(l.has("a"), "old");
+  assert.match(l.run("--json", "plan", "c", "--rule", "hidden a").stderr, /rules are fixed/);
+});

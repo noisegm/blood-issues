@@ -708,7 +708,7 @@ priv fn Places.fill(p: Places, r: Record, w: Wish, dirs: Vec<str>, origin: Optio
         try { p.attach_new(record)? } catch { Refused { why, .. } => fail Refused { why, exit: CANNOT_MOUNT } }
     }
     if tracked && !w.files_only { p.link_git(record, common)? }
-    p.note("new", record.name, record.source)?
+    p.note("new", record.name, record.source, record.created_event())?
     Opened { record, files: files + unread, caches, left_out: left }
 }
 

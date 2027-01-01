@@ -173,7 +173,7 @@ priv fn Places.tell_events(p: Places, to: view std.os.Fd, mut c: Caller) -> bool
         if line.is_empty() { continue }
         let parsed: Result<Event, std.json.Bad> = try std.json.decode<Event>(line)
         let .Ok(e) = parsed else { continue }
-        if !send_frame(to, "{\"event\":{${std.json.encode(e.event.clone())}:$line}}") { return false }
+        if !send_frame(to, "{\"event\":{${std.json.encode(e.event.clone())}:${e.native()}}}") { return false }
     }
     c.told = .Some(at + fresh.len())
     true

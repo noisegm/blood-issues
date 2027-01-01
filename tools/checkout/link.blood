@@ -151,7 +151,7 @@ pub fn Places.from_elsewhere(p: Places, record: Record, settings: Vec<(str, str)
         repo.git(["fetch", "-q", "--filter=blob:none", "--no-tags", "linked", "refs/linked"])?
         p.save(record)?
         p.attach_lazy(record)?
-        p.note("new", local, record.source)?
+        p.note("new", local, record.source, record.created_event())?
     } catch {
         Refused { why, exit } => {
             let _ = try std.sys.Fs.remove_tree(own)

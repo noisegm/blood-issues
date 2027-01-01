@@ -2,11 +2,28 @@ namespace checkout
 
 /// One thing that happened, as a line of JSON in `events.jsonl`.
 @derive(std.Json)
-pub struct Event { pub at: str, pub event: str, pub checkout: str, pub detail: str }
+pub struct Event {
+    pub at: str
+    pub event: str
+    pub checkout: str
+    pub detail: str
+    /// Capture the payload when the event occurs. A subscriber can wake up
+    /// after the checkout or its snapshots are already gone.
+    pub wire: str = ""
+}
+
+pub fn Event.native(e: Event) -> str {
+    "{\"at\":${std.json.encode(e.at)},\"event\":${std.json.encode(e.event)},\"checkout\":${std.json.encode(e.checkout)},\"detail\":${std.json.encode(e.detail)}}"
+}
+
+pub fn Record.created_event(r: Record) -> str {
+    "{\"event\":{\"created\":{\"checkout\":${r.wire(false, r.created)}}}}"
+}
 
 /// Records what a command did, for whoever is following along.
-pub fn Places.note(p: Places, event: str, name: str, detail: str = "") needs { Disk } fails { Refused } {
-    let line = "${std.json.encode(Event { at: std.time.format_rfc3339(std.sys.Clock.wall()), event: event.clone(), checkout: name.clone(), detail: detail.clone() })}\n"
+pub fn Places.note(p: Places, event: str, name: str, detail: str = "", wire: str = "") needs { Disk } fails { Refused } {
+    let payload = if event == "rm" { "{\"event\":{\"removed\":{\"name\":${std.json.encode(name)}}}}" } else { wire.clone() }
+    let line = "${std.json.encode(Event { at: std.time.format_rfc3339(std.sys.Clock.wall()), event: event.clone(), checkout: name.clone(), detail: detail.clone(), wire: payload })}\n"
     let file = std.path.join(p.state, "events.jsonl")
     try {
         let fd = std.sys.Fs.open(file, .ReadWriteCreateNoFollow)?
@@ -18,7 +35,7 @@ pub fn Places.note(p: Places, event: str, name: str, detail: str = "") needs { D
 }
 
 /// Prints each event from now on, until interrupted or no longer read.
-pub fn Places.subscribe(p: Places) needs { Disk, std.sys.Stdio, std.sys.Signals } fails { Refused, std.sys.IoError } {
+pub fn Places.subscribe(p: Places, wire: bool = false) needs { Disk, std.sys.Stdio, std.sys.Signals } fails { Refused, std.sys.IoError } {
     let watch = std.sys.Signals.open([.Int, .Term, .Hup])?
     defer { let _ = try std.sys.Signals.close(move watch) }
     let fd = std.sys.Fs.open(std.path.join(p.state, "events.jsonl"), .ReadWriteCreateNoFollow)?
@@ -31,7 +48,14 @@ pub fn Places.subscribe(p: Places) needs { Disk, std.sys.Stdio, std.sys.Signals 
         // Whole lines only are there while no one is writing.
         if size > at { at += std.sys.Fs.read_at(fd, at, size - at, mut fresh)? }
         std.sys.Fs.lock(fd, .Unlock)?
-        if !fresh.is_empty() { std.sys.Stdio.write_out(fresh.view_of())? }
+        if !fresh.is_empty() {
+            let text = fresh.to_str() catch { std.Malformed { .. } => "" }
+            for line in std.text.lines(text) {
+                let .Ok(e) = try std.json.decode<Event>(line) else { continue }
+                if wire { if !e.wire.is_empty() { say(e.wire)? } }
+                else { say(e.native())? }
+            }
+        }
         if std.sys.Signals.wait(watch, .Some(100_000_000))? is .Some(_) { break }
     }
 }

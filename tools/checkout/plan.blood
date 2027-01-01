@@ -154,11 +154,13 @@ pub fn Places.plan(p: Places, within: str, given: Vec<str>, on: str, json: bool)
     let wire = json && wire_mode()
     let dir: str = ""
     let store: str = ""
+    let source_root: str = ""
     let rules: Vec<Rule> = []
     if is_name(within) && kind_of(std.path.join(p.state, "$within/record.json")) is .Some(_) {
         if wire && !given.is_empty() { fail Refused { why: "a checkout's rules are fixed when it is created; plan its folder to try other rules" } }
         let r = p.find(within)?
         dir = r.path.clone()
+        source_root = r.source.clone()
         store = p.store(within)
         rules = r.rules.clone()
         for rule in rules_of("/dev/null", given)? { rules.push(rule.clone()) }
@@ -166,6 +168,7 @@ pub fn Places.plan(p: Places, within: str, given: Vec<str>, on: str, json: bool)
         dir = std.sys.Fs.resolve(within)?
         if wire && ask(dir, ["rev-parse", "--show-toplevel"])? is .Some(top) { dir = top.clone() }
         rules = rules_of(dir, given)?
+        source_root = dir.clone()
     }
     let base = upstream_of(dir)?
     let plan = Plan { on: on.clone(), files: 0, bytes: 0, rebuild: [], leave: [], warnings: [], origin: PlanSet { files: 0, bytes: 0, paths: [] }, here: PlanSet { files: 0, bytes: 0, paths: [] }, upstream: .None, cache: [], local: [], lock: "" }
@@ -229,7 +232,7 @@ pub fn Places.plan(p: Places, within: str, given: Vec<str>, on: str, json: bool)
     if wire {
         let cache = [c.wire() for c in plan.cache]
         let notices = if scan.warnings.is_empty() { "null" } else { std.json.encode(scan.warnings) }
-        let response = "{\"root\":${std.json.encode(dir)},\"on\":\"$on\",\"lock\":\"${plan.lock}\",\"repos\":[${std.text.join(scan.repos, ",")}],\"source\":${source.wire()},\"origin\":${plan.origin.wire()},\"here\":${plan.here.wire()},\"cache\":[${std.text.join(cache, ",")}],\"local\":${local.wire()},\"hidden\":${hidden.wire()},\"warnings\":$notices}"
+        let response = "{\"root\":${std.json.encode(source_root)},\"on\":\"$on\",\"lock\":\"${plan.lock}\",\"repos\":[${std.text.join(scan.repos, ",")}],\"source\":${source.wire()},\"origin\":${plan.origin.wire()},\"here\":${plan.here.wire()},\"cache\":[${std.text.join(cache, ",")}],\"local\":${local.wire()},\"hidden\":${hidden.wire()},\"warnings\":$notices}"
         for path in plan.warnings { std.sys.Stdio.eprintln("warning  $path looks like a credential and would be sent") }
         say(response)?
     } else if json { say(std.json.encode(plan))? } else {
