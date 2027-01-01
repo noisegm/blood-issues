@@ -737,7 +737,7 @@ test("grep searches a folder or checkout, without ignored files or secrets", (t)
   l.ok("new", ".", "--name", "c");
   l.edit("new.txt", "needle new\n");
   const hits = JSON.parse(l.ok("--json", "grep", "needle new", "c")).matches;
-  assert.deepEqual(hits, [{ path: "new.txt", line: 1, text: "needle new" }]);
+  assert.deepEqual(hits, [{ path: "new.txt", line: 1, text: "needle new", truncated: false, count: 0 }]);
 });
 
 test("glob lists paths by pattern, type, age and number", (t) => {

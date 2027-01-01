@@ -144,7 +144,7 @@ test("grep and glob take the options of ovnfs", (t) => {
   ]);
   assert.deepEqual(found("needle", "--max-file-size", "8", "--glob", "*.rs"), []);
   assert.deepEqual(found("needle two", "-i", "--max-columns", "6", "--literal"), [
-    "src/a.rs:2:Needle",
+    "src/a.rs:2:Nee...",
   ]);
   assert.deepEqual(found("two\\nthree", "--multiline"), [
     "src/a.rs:2:Needle two",

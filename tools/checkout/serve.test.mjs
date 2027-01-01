@@ -461,7 +461,7 @@ test("grep, glob and ls --idle leave a lazy checkout unmounted", (t) => {
   l.ok("serve", "stop");
   assert.equal(l.ok("grep", "two", "c"), "d/b:1:two\nnew:1:two more");
   assert.deepEqual(JSON.parse(l.ok("--json", "grep", "more", "c")).matches, [
-    { path: "new", line: 1, text: "two more" },
+    { path: "new", line: 1, text: "two more", truncated: false, count: 0 },
   ]);
   assert.equal(l.run("grep", "nowhere", "c").status, 0);
   assert.equal(l.ok("glob", "*", "c", "--type", "file"), "a\nd/b\nnew");

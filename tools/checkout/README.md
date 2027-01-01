@@ -237,9 +237,26 @@ when. `stale_purge` in the settings sets the delay; `0` turns this off.
 checkout, without ignored files (by `.gitignore` or `.ignore`), and in a folder
 without secrets. The pattern is Perl's: `\d`, `\w`, `\b`, lazy repeats and `(?i)`
 mean what they mean in `ovnfs`, and backreferences and lookarounds work besides.
-One difference: `ovnfs` takes a pattern that is not valid as the text it
-probably meant, where here it is an error. Finding nothing is not: the exit code is 0 (`ovnfs`'s
-`docs/checkouts.md`, "Search: `grep` and `glob`": "Empty results succeed"). As in `ovnfs`, both skip names that
+For an incomplete call such as `foo(`, the default mode retries a pattern
+compilation error with escaped parentheses, then falls back to plain text.
+An empty search succeeds.
+
+In JSON mode, `grep` returns `matches`, `total_matches`, `files_with_matches`,
+`files_searched`, `limit_reached` and `skipped_oversized`. A match wider than
+`--max-columns` has a short window around the first match and its one-based
+character column. Context lines appear once even when hits are adjacent.
+`glob` returns `matches`, `total` and `truncated`. Each entry includes a path,
+type, size and modification time. Use `--mtime` for sizes and nanosecond
+timestamps. `CHECKOUTS_JSON=native` keeps the old compact responses, window
+format and pattern errors.
+
+The search engines still differ. PCRE extensions and Perl's multiline
+patterns can produce different answers from ovnfs. A glob filtered by type
+follows local symlinks only when they resolve inside the directory. Lazy
+tree globbing keeps symlinks as entries and uses the checkout creation time
+for untouched paths.
+
+As in `ovnfs`, both skip names that
 start with a dot (`--hidden`), `node_modules` (`--node-modules`, or name it in
 the pattern) and `.git`, and take `--no-ignore`, `--anchored`, `--max-depth`,
 `--path` and `--workers`. `grep` also takes `--glob`, `--exclude`, `--type`,
@@ -997,7 +1014,7 @@ blood check
 blood test
 blood build -o checkout
 export CHECKOUT_BIN="$PWD/checkout"
-node --test --test-concurrency=1 compat.test.mjs incremental.test.mjs plan.test.mjs windows.test.mjs winfsp.test.mjs fuse.test.mjs
+node --test --test-concurrency=1 compat.test.mjs search.test.mjs incremental.test.mjs plan.test.mjs windows.test.mjs winfsp.test.mjs fuse.test.mjs
 (cd windows && GO111MODULE=off go test -v)
 ```
 

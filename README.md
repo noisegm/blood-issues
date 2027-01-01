@@ -34,7 +34,9 @@ The default CLI follows OVNFS 0.2.6 for the local checkout lifecycle. `--json` w
 
 Run `checkout plan . --json` to inspect the source, upstream, cache, local and hidden file groups. To compare directly against ovnfs 0.2.6, set `OVNFS_BIN` to the absolute path of that executable and follow the [test guide](tools/checkout/README.md#validating-checkout-changes).
 
-Use `CHECKOUTS_JSON=native` for the previous listing, snapshot, plan, diff, apply and status behavior, including numeric snapshot output and the previous apply history policy. The `serve` diagnostics, `diff --stat` and branch workflows remain Blood extensions. See the [compatibility guide](tools/checkout/README.md#compatibility-and-history) and [validation instructions](tools/checkout/README.md#validating-checkout-changes).
+The default `grep --json` output includes match counts, the number of files searched, context lines and limit information. `glob --json` includes entry types, optional size and time metadata, total matches and truncation. Run the comparison tests with `OVNFS_BIN` set to ovnfs 0.2.6.
+
+Use `CHECKOUTS_JSON=native` for the previous listing, snapshot, plan, diff, apply, search and status behavior, including numeric snapshot output and the previous apply history policy. The `serve` diagnostics, `diff --stat` and branch workflows remain Blood extensions. See the [compatibility guide](tools/checkout/README.md#compatibility-and-history) and [validation instructions](tools/checkout/README.md#validating-checkout-changes).
 
 By default, any unresolved merge conflict keeps all proposed changes out of the source. For ovnfs behavior, run `checkout apply demo --merge` or set `checkout config set apply merge`. This writes clean changes and text conflict markers to the source.
 

@@ -155,7 +155,10 @@ for (const how of ["--copy", "--lazy"]) {
       assert.deepEqual(lines("\\bpl\\w+?n\\b", where), ["a:2:plain"]);
       assert.deepEqual(lines("nowhere", where), []);
       assert.deepEqual(l.ok("glob", "**/*.log", where), "keep.log");
+      assert.deepEqual(lines("(unclosed", where), []);
+      l.env.CHECKOUTS_JSON = "native";
       const bad = l.run("grep", "(unclosed", where);
+      delete l.env.CHECKOUTS_JSON;
       assert.equal(bad.status, 2, bad.stdout);
       assert.match(bad.stderr, /grep/);
     }
