@@ -89,11 +89,13 @@ pub struct V4 {
     pub walked: Map<str, u64>
     /// When a file's delegation was last asked back, by checkout and path.
     pub recalls: Map<str, Recalled>
+    /// Recalls not answered yet, by the connection the answer comes on.
+    pub recalling: Map<i32, Recalling>
     pub xid: u32
 }
 
 pub fn V4.new(boot: u32, now: i64) -> V4 {
-    V4 { boot, grace: now + LEASE * SECOND, clients: Map.new(), unconfirmed: Map.new(), expired: Map.new(), given: 0, counter: 0, holds: Map.new(), locks: [], walked: Map.new(), recalls: Map.new(), xid: 0 }
+    V4 { boot, grace: now + LEASE * SECOND, clients: Map.new(), unconfirmed: Map.new(), expired: Map.new(), given: 0, counter: 0, holds: Map.new(), locks: [], walked: Map.new(), recalls: Map.new(), recalling: Map.new(), xid: 0 }
 }
 
 pub fn V4.client_id(mut v: V4, name: Vec<u8>, verf: u64) -> u64 {

@@ -1,0 +1,81 @@
+namespace checkout
+
+// Files of writable folders that the server keeps open for a while. On macOS a
+// program that watches files, such as a virus scanner, may hold up every `open`
+// until it has read a file that was just written. If it reads that file through
+// our mount, and we have to open it to answer, each waits for the other. What
+// is open already is read and written without asking anyone.
+
+/// How long a file stays open after its last use.
+priv const KEPT_FOR: i64 = 10_000_000_000
+
+priv struct KeptFile { pub fd: i32, pub disk: str, pub used: i64, pub writes: bool }
+
+/// By device and inode: an open file keeps its inode from being used again, so
+/// a name that now means another file never finds the old one.
+pub struct Kept {
+    /// How many; none unless a server says so.
+    pub limit: u64 = 0
+    pub files: Map<str, KeptFile> = Map.new()
+}
+
+pub fn close_fd(fd: i32) needs { std.os.Libc, std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+/// The open file of `n`, which is opened if it is not yet, and stays ours.
+pub fn Kept.open(mut k: Kept, n: Node, writes: bool) -> i32 needs { Disk } fails { std.sys.IoError, std.os.Errno } {
+    if k.files.shift_remove("${n.dev}:${n.ino}") is .Some(f) {
+        if f.writes || !writes {
+            f.used = now_ns()
+            let fd = f.fd
+            k.files.insert("${n.dev}:${n.ino}", f)
+            return fd
+        }
+        close_fd(f.fd)
+    }
+    if writes {
+        let fd = open_to_write(n)?
+        return k.keep(move fd, n.disk, true)?
+    }
+    // To write as well, if it may be: what is read is often written next.
+    if n.mode & 128 != 0 {
+        let both = try std.sys.Fs.open(n.disk, .ReadWriteNoFollow)
+        match move both { .Ok(fd) => return k.keep(move fd, n.disk, true)?, .Err(_) => {} }
+    }
+    let fd = std.sys.Fs.open(n.disk, .ReadNonBlockNoFollow)?
+    k.keep(move fd, n.disk, false)?
+}
+
+/// Keeps a file that is open already.
+pub fn Kept.keep(mut k: Kept, move fd: std.os.Fd, disk: str, writes: bool) -> i32 needs { Disk } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat_fd(fd) catch { e => { std.sys.Fs.close_quiet(move fd); fail e } }
+    let raw = std.os.into_raw(move fd)
+    let key = "${st.dev}:${st.inode}"
+    if k.files.shift_remove(key) is .Some(old) { close_fd(old.fd) }
+    while k.files.len() >= k.limit {
+        // The one used longest ago is first: each use puts a file last.
+        let first = k.files.keys_view()[0].clone()
+        if k.files.shift_remove(first) is .Some(old) { close_fd(old.fd) }
+    }
+    k.files.insert(key, KeptFile { fd: raw, disk: disk.clone(), used: now_ns(), writes })
+    raw
+}
+
+/// Closes what was not used for a while.
+pub fn Kept.sweep(mut k: Kept) needs { Disk } {
+    let now = now_ns()
+    for key in k.files.keys_view().to_vec() {
+        if k.files.get_view(key) is .Some(f) && now - f.used < KEPT_FOR { return }
+        if k.files.shift_remove(key) is .Some(f) { close_fd(f.fd) }
+    }
+}
+
+/// Closes those in a folder that is going away.
+pub fn Kept.close_under(mut k: Kept, folder: str) needs { Disk } {
+    for key in k.files.keys_view().to_vec() {
+        if k.files.get_view(key) is .Some(f) && !f.disk.starts_with("$folder/") { continue }
+        if k.files.shift_remove(key) is .Some(f) { close_fd(f.fd) }
+    }
+}

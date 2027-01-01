@@ -1,10 +1,11 @@
 namespace checkout
 
 // The calls NFSv4.0 makes back to a client: one to see that it can be reached,
-// and one to ask a delegation back. The server waits for the answer; a client
-// gives it at once and returns the delegation afterwards.
+// and one to ask a delegation back. The server must not wait for the answer: a
+// kernel may give it only after we answered what it asked before, and every
+// other client would wait as well.
 
-priv const WAIT: u64 = 5_000_000_000
+pub const WAIT: u64 = 5_000_000_000
 priv const LAST_PART: u32 = 2147483648
 
 /// `h1.h2.h3.h4.p1.p2`, as SETCLIENTID gives an address; port 0 if it is none.
@@ -19,28 +20,21 @@ pub fn callback_at(netid: str, uaddr: str) -> (str, u16) {
     ("${numbers[0]}.${numbers[1]}.${numbers[2]}.${numbers[3]}", (numbers[4] * 256 + numbers[5]).to_u16())
 }
 
-priv fn exchange(to: str, request: std.bytes.Bytes) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll } fails { Refused, std.sys.IoError } {
-    let at = address(to)?
-    let fd = std.sys.Net.connect(at, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
-    defer std.sys.Net.close_quiet(move fd)
-    std.sys.Net.send(fd, request.view_of())?
-    let poll = std.sys.Poll.open()?
-    defer { let _ = try std.sys.Poll.close(mut poll) }
-    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
-    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
-    let got = std.bytes.Bytes.new()
-    while got.len() < 4 || got.len() < 4 + (std.bytes.load_u32_be(got.view_of(), 0) % LAST_PART).to_u64() {
-        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(WAIT))?
-        if ready.is_empty() || got.len() > 65536 || std.sys.Net.recv_upto(fd, mut got, 4096)? == 0 {
-            fail Refused { why: "no answer" }
-        }
-    }
-    got
+/// A call whose answer has not come yet: a recall, or without a `key` the one
+/// that only sees whether the client is there.
+pub struct Recalling { pub xid: u32, pub key: u64, pub client: u64, pub sent: i64, pub inbox: std.bytes.Bytes, pub polled: bool = false }
+
+priv fn dial(to: str, request: std.bytes.Bytes) -> std.os.Fd needs { std.sys.Net } fails { Refused, std.sys.IoError } {
+    let fd = std.sys.Net.connect(address(to)?, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    std.sys.Net.send(fd, request.view_of()) catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+    fd
 }
 
-/// Makes call `proc` of the client's callback program and gives what it
-/// answered, if it took the call.
-pub fn call_back(to: str, program: u32, xid: u32, proc: u32, args: std.bytes.Bytes) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll } {
+/// Whether all of an answer is there.
+priv fn whole(got: std.bytes.Bytes) -> bool { got.len() >= 4 && got.len() >= 4 + (std.bytes.load_u32_be(got.view_of(), 0) % LAST_PART).to_u64() }
+
+/// Call `proc` of a client's callback program, as it is sent.
+priv fn call_record(program: u32, xid: u32, proc: u32, args: std.bytes.Bytes) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     put_u32(mut out, 0)
     for word in [xid, 0u32, 2, program, 1, proc] { put_u32(mut out, word) }
@@ -56,14 +50,24 @@ pub fn call_back(to: str, program: u32, xid: u32, proc: u32, args: std.bytes.Byt
     out.push_bytes(args.view_of())
     let n = out.len() - 4
     std.bytes.store_u32_be_slice(mut out.slice_mut(0, 4), 0, LAST_PART + n.to_u32())
-    try {
-        let got = exchange(to, out)?
-        let a = Xdr { data: got.view_of().to_vec(), at: 4 }
-        answered(mut a, xid)
-    } catch {
-        Refused { .. } => .None,
-        std.sys.IoError { .. } => .None,
-    }
+    out
+}
+
+/// Makes the call, and gives the connection its answer will come on.
+pub fn start_call(to: str, program: u32, xid: u32, proc: u32, args: std.bytes.Bytes) -> Option<i32> needs { std.sys.Net } {
+    try { std.os.into_raw(dial(to, call_record(program, xid, proc, args))?) }
+}
+
+/// What came on that connection: nothing while the answer is not whole, then
+/// what it was, which is nothing if the client did not take the call.
+pub fn Recalling.hear(mut r: Recalling, fd: i32) -> Option<Option<Vec<u8>>> needs { std.sys.Net, std.os.Libc } {
+    let f = std.os.from_raw(fd)
+    let came = try std.sys.Net.recv_upto(f, mut r.inbox, 4096)
+    let _ = std.os.into_raw(move f)
+    if !(came is .Ok(n) && n > 0) || r.inbox.len() > 65536 { return .Some(.None) }
+    if !whole(r.inbox) { return .None }
+    let a = Xdr { data: r.inbox.view_of().to_vec(), at: 4 }
+    .Some(answered(mut a, r.xid))
 }
 
 priv fn answered(mut a: Xdr, xid: u32) -> Option<Vec<u8>> {

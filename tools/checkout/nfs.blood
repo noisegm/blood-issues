@@ -129,12 +129,36 @@ priv fn read_sattr(mut a: Xdr) -> Sattr needs { Disk } fails { Garbled } {
 
 /// Opens a file of the writable folder to write in, even a read-only one: who
 /// made it so may still be writing it.
-pub fn write_file(n: Node, at: u64, data: [u8], size: Option<u64>) needs { Disk } fails { std.sys.IoError, std.os.Errno } {
+pub fn open_to_write(n: Node) -> std.os.Fd needs { Disk } fails { std.sys.IoError, std.os.Errno } {
     let locked = n.mode % 256 < 128 || n.mode / 256 % 2 == 0
     if locked { set_mode(n.disk, n.mode + 128)? }
     defer { if locked { let _ = try set_mode(n.disk, n.mode) } }
-    let fd = std.sys.Fs.open(n.disk, .ReadWriteNoFollow)?
+    std.sys.Fs.open(n.disk, .ReadWriteNoFollow)?
+}
+
+pub fn write_file(n: Node, at: u64, data: [u8], size: Option<u64>) needs { Disk } fails { std.sys.IoError, std.os.Errno } {
+    let fd = open_to_write(n)?
     defer std.sys.Fs.close_quiet(move fd)
+    write_to(fd, at, data, size)?
+}
+
+/// The same, by a file that stays open if the server keeps some.
+pub fn Cache.write_file(mut c: Cache, n: Node, at: u64, data: [u8], size: Option<u64>) needs { Disk } fails { std.sys.IoError, std.os.Errno } {
+    if c.kept.limit == 0 { write_file(n, at, data, size)?; return }
+    let fd = std.os.from_raw(c.kept.open(n, true)?)
+    defer { let _ = std.os.into_raw(move fd) }
+    write_to(fd, at, data, size)?
+}
+
+/// Has what was written to a file reach the disk.
+pub fn Cache.sync_file(mut c: Cache, n: Node) needs { Disk } fails { std.sys.IoError, std.os.Errno } {
+    if c.kept.limit == 0 || !n.own { sync_disk(n.disk)?; return }
+    let fd = std.os.from_raw(c.kept.open(n, false)?)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn write_to(fd: std.os.Fd, at: u64, data: [u8], size: Option<u64>) needs { Disk } fails { std.sys.IoError } {
     if size is .Some(len) { std.sys.Fs.truncate(fd, len)? }
     let done: u64 = 0
     while done < data.len() { done += std.sys.Fs.write_at(fd, at + done, data[done..data.len()])? }
@@ -143,7 +167,7 @@ pub fn write_file(n: Node, at: u64, data: [u8], size: Option<u64>) needs { Disk 
 pub fn apply_sattr(x: Export, path: str, a: Sattr, mut cache: Cache) needs { Disk } fails { Refused, std.sys.IoError, std.os.Errno } {
     x.own(path, mut cache, a.size == .Some(0))?
     let n = x.find(path) ?? fail std.os.Errno { code: std.os.ENOENT }
-    if a.size is .Some(len) && n.kind == FILE { write_file(n, 0, [], .Some(len))? }
+    if a.size is .Some(len) && n.kind == FILE { cache.write_file(n, 0, [], .Some(len))? }
     if a.mode is .Some(mode) && n.kind != LINK { set_mode(n.disk, mode)? }
     if a.atime.is_some() || a.mtime.is_some() {
         let after = x.find(path) ?? return
@@ -217,7 +241,7 @@ pub fn make(mut x: Export, dir: str, name: str, kind: u32, mode: u32, target: st
 }
 
 /// Up to `want` bytes of a file from `at`.
-pub fn Share.read_bytes(mut s: Share, x: Export, path: str, n: Node, at: u64, want: u64) -> std.bytes.Bytes needs { Disk } fails { Refused, std.sys.IoError } {
+pub fn Share.read_bytes(mut s: Share, x: Export, path: str, n: Node, at: u64, want: u64) -> std.bytes.Bytes needs { Disk } fails { Refused, std.sys.IoError, std.os.Errno } {
     let data = std.bytes.Bytes.new()
     if n.disk.is_empty() {
         // A linked one asks the other machine for each, so only what is wanted.
@@ -225,13 +249,24 @@ pub fn Share.read_bytes(mut s: Share, x: Export, path: str, n: Node, at: u64, wa
         let all = s.cache.content(x.store, n.oid)?
         if at < all.len() { data.push_bytes(all.view_of()[at..std.num.min(all.len(), at + want)]) }
     } else if want > 0 && at < n.size {
-        let fd = std.sys.Fs.open(n.disk, .ReadNonBlockNoFollow)?
-        defer std.sys.Fs.close_quiet(move fd)
-        while data.len() < want {
-            if std.sys.Fs.read_at(fd, at + data.len(), want - data.len(), mut data)? == 0 { break }
+        // One its owner may not read is refused by opening it.
+        if s.cache.kept.limit > 0 && n.own && n.mode & 256 != 0 {
+            let fd = std.os.from_raw(s.cache.kept.open(n, false)?)
+            defer { let _ = std.os.into_raw(move fd) }
+            read_from(fd, at, want, mut data)?
+        } else {
+            let fd = std.sys.Fs.open(n.disk, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            read_from(fd, at, want, mut data)?
         }
     }
     data
+}
+
+priv fn read_from(fd: std.os.Fd, at: u64, want: u64, mut data: std.bytes.Bytes) needs { Disk } fails { std.sys.IoError } {
+    while data.len() < want {
+        if std.sys.Fs.read_at(fd, at + data.len(), want - data.len(), mut data)? == 0 { break }
+    }
 }
 
 /// Answers one NFS call. `a` holds the arguments, `out` gets the result.
@@ -348,8 +383,8 @@ priv fn Share.run_call(mut s: Share, mut x: Export, e: u32, proc: u32, path: str
             let held = !now && s.cache.held.keep(n.disk, at, data.view_of())
             if !held {
                 s.cache.held.flush(n.disk)
-                write_file(n, at, data.view_of(), .None)?
-                if now && s.fsync { sync_disk(n.disk)? }
+                s.cache.write_file(n, at, data.view_of(), .None)?
+                if now && s.fsync { s.cache.sync_file(n)? }
             }
             put_u32(mut out, 0)
             put_bool(mut out, false)
@@ -498,7 +533,7 @@ priv fn Share.run_call(mut s: Share, mut x: Export, e: u32, proc: u32, path: str
         },
         21 => {
             // What was held is written out already, before this was called.
-            if s.fsync && x.find(path) is .Some(n) && n.kind == FILE && !n.disk.is_empty() { sync_disk(n.disk)? }
+            if s.fsync && x.find(path) is .Some(n) && n.kind == FILE && !n.disk.is_empty() { s.cache.sync_file(n)? }
             put_u32(mut out, 0)
             put_wcc(mut out, s, mut x, e, path)
             put_u64(mut out, s.verifier)

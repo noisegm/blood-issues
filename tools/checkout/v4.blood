@@ -361,9 +361,9 @@ priv fn Share.probe(mut s: Share, mut c: V4Client) needs { Disk, std.sys.Net, st
     if c.port == 0 { return }
     s.v4.xid += 1
     c.probed = now_ns()
-    let answer = call_back("${c.host}:${c.port}", c.program, s.v4.xid, 0, std.bytes.Bytes.new())
-    c.up = answer is .Some(_)
-    if c.up { c.down = false }
+    if start_call("${c.host}:${c.port}", c.program, s.v4.xid, 0, std.bytes.Bytes.new()) is .Some(fd) {
+        s.v4.recalling.insert(fd, Recalling { xid: s.v4.xid, key: 0, client: c.id, sent: c.probed, inbox: std.bytes.Bytes.new() })
+    }
 }
 
 priv fn Share.renew(mut s: Share, id: u64) -> u32 needs { Disk, std.sys.Net, std.sys.Poll } {
@@ -377,12 +377,14 @@ priv fn Share.renew(mut s: Share, id: u64) -> u32 needs { Disk, std.sys.Net, std
     if down { CB_PATH_DOWN } else { 0 }
 }
 
-/// Asks one delegation back.
+/// Asks one delegation back. The answer comes later, to `hear_recall`; until
+/// the delegation is returned, who needs the file is told DELAY.
 priv fn Share.recall_one(mut s: Share, key: u64) needs { Disk, std.sys.Net, std.sys.Poll } {
     let held = s.v4.holds.shift_remove(key)
     let .Some(h) = held else { return }
     let client = s.v4.clients.shift_remove(h.client)
     let .Some(c) = client else { return }
+    // It cannot be asked, so it is taken away.
     if c.port == 0 || c.down { s.v4.clients.insert(h.client, c); return }
     let args = std.bytes.Bytes.new()
     put_opaque(mut args, std.bytes.of_str("recall").view_of())
@@ -391,21 +393,66 @@ priv fn Share.recall_one(mut s: Share, key: u64) needs { Disk, std.sys.Net, std.
     put_bool(mut args, false)
     put_opaque(mut args, handle_bytes(s, Fh { set: true, e: h.e, id: h.file, name: "" }).view_of())
     s.v4.xid += 1
-    let answer = call_back("${c.host}:${c.port}", c.program, s.v4.xid, 1, args)
-    match answer {
-        .Some(body) => {
-            // A client that has not yet seen what it was given says no: it is
-            // asked again by the next request that needs the file.
-            if body.len() >= 4 && std.bytes.load_u32_be(body.view_of(), 0) != 0 {
-                h.tries += 1
-                h.recalled = 0
-            } else { h.recalled = now_ns() }
-            if h.tries < 5 { s.v4.holds.insert(key, h) }
+    match start_call("${c.host}:${c.port}", c.program, s.v4.xid, 1, args) {
+        .Some(fd) => {
+            h.recalled = now_ns()
+            s.v4.recalling.insert(fd, Recalling { xid: s.v4.xid, key, client: c.id, sent: h.recalled, inbox: std.bytes.Bytes.new() })
+            s.v4.holds.insert(key, h)
         },
         // Unreachable: it is taken away.
         .None => { c.up = false; c.down = true },
     }
     s.v4.clients.insert(c.id, c)
+}
+
+/// Takes what came on the connection of a recall. False when it is done with,
+/// and is to be closed.
+pub fn Share.hear_recall(mut s: Share, fd: i32) -> bool needs { Disk, std.sys.Net, std.os.Libc } {
+    let r = s.v4.recalling.shift_remove(fd) ?? return false
+    let came = r.hear(fd)
+    let .Some(answer) = came else { s.v4.recalling.insert(fd, r); return true }
+    s.recall_answered(r, answer)
+    false
+}
+
+priv fn Share.recall_answered(mut s: Share, r: Recalling, answer: Option<Vec<u8>>) {
+    if r.key == 0 {
+        if answer.is_some() && s.v4.clients.shift_remove(r.client) is .Some(c) {
+            c.up = true
+            c.down = false
+            s.v4.clients.insert(r.client, c)
+        }
+        return
+    }
+    let .Some(body) = answer else {
+        // Unreachable: it is taken away.
+        let _ = s.v4.holds.remove(r.key)
+        if s.v4.clients.shift_remove(r.client) is .Some(c) {
+            c.up = false
+            c.down = true
+            s.v4.clients.insert(r.client, c)
+        }
+        return
+    }
+    if body.len() < 4 || std.bytes.load_u32_be(body.view_of(), 0) == 0 { return }
+    // A client that has not yet seen what it was given says no: it is asked
+    // again by the next request that needs the file. It may have returned it.
+    if s.v4.holds.shift_remove(r.key) is .Some(h) {
+        h.tries += 1
+        h.recalled = 0
+        if h.tries < 5 { s.v4.holds.insert(r.key, h) }
+    }
+}
+
+/// Gives up on recalls that were not answered in time; gives the connections
+/// to close.
+pub fn Share.late_recalls(mut s: Share) -> Vec<i32> needs { Disk } {
+    let late: Vec<i32> = []
+    for fd in s.v4.recalling.keys_view().to_vec() {
+        if !(s.v4.recalling.get_view(fd) is .Some(r) && now_ns() - r.sent >= WAIT.to_i64()) { continue }
+        if s.v4.recalling.shift_remove(fd) is .Some(r) { s.recall_answered(r, .None); late.push(fd) }
+    }
+    late
 }
 
 /// Asks back the delegations of a file that are not `who`'s.
@@ -449,7 +496,9 @@ pub fn Share.look(mut s: Share) needs { Disk, std.sys.Net, std.sys.Poll } {
         if s.exports.get_view(d.0) is .Some(x) && d.1 <= x.paths.len() { now = change_at(x.to_owned(), x.paths[d.1 - 1]) }
         if now != d.2 {
             s.recall_one(key)
-            s.note_recall(d.0, d.1)
+            // Of a checkout that is gone nothing can be returned: its handles
+            // are stale. The client is still told to let go of what it cached.
+            if s.exports.contains(d.0) { s.note_recall(d.0, d.1) } else { let _ = s.v4.holds.remove(key) }
         }
     }
 }
@@ -592,8 +641,8 @@ priv fn Share.file_op(mut s: Share, mut x: Export, mut c: Compound, op: u32, bef
             if at > 9223372036854775807 - data.len() { return FBIG }
             x.own(path, mut s.cache)?
             let owned = x.find(path) ?? return STALE_4
-            write_file(owned, at, data.view_of(), .None)?
-            if s.fsync { sync_disk(owned.disk)? }
+            s.cache.write_file(owned, at, data.view_of(), .None)?
+            if s.fsync { s.cache.sync_file(owned)? }
             s.changed(x, who, e, id)
             put_u32(mut out, data.len().to_u32())
             // It is written before we answer.
@@ -604,7 +653,7 @@ priv fn Share.file_op(mut s: Share, mut x: Export, mut c: Compound, op: u32, bef
         5 => {
             let _ = a.u64()?
             let _ = a.u32()?
-            if s.fsync && n.kind == FILE && !n.disk.is_empty() { sync_disk(n.disk)? }
+            if s.fsync && n.kind == FILE && !n.disk.is_empty() { s.cache.sync_file(n)? }
             put_u64(mut out, s.verifier)
         },
         // SETATTR

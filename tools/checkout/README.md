@@ -593,10 +593,17 @@ reachable from the client.
 
 It keeps open files and byte-range locks, and may hand a client a file to cache
 (a read delegation), which it asks back when the file is changed by NFSv3, FUSE
-or a `checkout` command. Locks and opens are lost when the server restarts; the
+or a `checkout` command. It does not wait for the client to answer that: others
+are served meanwhile, and a client that says nothing for five seconds loses the
+file. Locks and opens are lost when the server restarts; the
 client then opens its files again. It refuses, as ovnfs does, share
 reservations, named attributes and minor versions other than 0. Unlike ovnfs,
 one mount shows one checkout.
+
+On macOS the server keeps up to 32 changed files open for ten seconds after
+their last use. A virus scanner there can hold up every `open` on the machine
+while it reads a file that was just written, and if it reads it through our
+mount, the server must be able to answer without opening anything.
 
 A server with no checkout ends after ten minutes, unless `serve install` keeps
 it or `--listen` lets others in; `serve start --idle-exit TIME`, or `idle_exit`

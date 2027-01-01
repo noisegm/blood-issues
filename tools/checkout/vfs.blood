@@ -21,6 +21,9 @@ pub struct Node {
     pub oid: str
     /// In the writable layer.
     pub own: bool
+    /// Which file it is, if it is on disk.
+    pub dev: u64 = 0
+    pub ino: u64 = 0
 }
 
 /// What one mount shows: a writable folder over a Git tree that is only read.
@@ -141,7 +144,7 @@ pub fn on_disk(path: str, own: bool) -> Option<Node> needs { Disk } {
         let other = st.mode.to_u64() / 4096
         let kind = match st.kind { .File => FILE, .Dir => DIR, .Symlink => LINK, .Other => if other == 1 { FIFO } else if other == 12 { SOCK } else { 0 } }
         if kind == 0 { return .None }
-        return .Some(Node { kind, mode: st.mode.to_u64().to_u32() % 4096, size: st.len, mtime: st.modified.ns, ctime: st.changed.ns, disk: path.clone(), oid: "", own })
+        return .Some(Node { kind, mode: st.mode.to_u64().to_u32() % 4096, size: st.len, mtime: st.modified.ns, ctime: st.changed.ns, disk: path.clone(), oid: "", own, dev: st.dev, ino: st.inode })
     }
     .None
 }

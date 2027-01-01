@@ -312,10 +312,16 @@ test("NFSv4.0 locks keep two clients apart until they are given up", async (t) =
   await good(one, [...on, lock(first, a, "mine", 0, 4)]);
 });
 
-/** A client's callback: answers calls, and remembers which stateids were asked back. */
-async function callbacks(t) {
+/**
+ * A client's callback: answers calls, and remembers which stateids were asked back.
+ * It takes calls of procedure `mute` and never answers them: 0 sees whether it
+ * is there, 1 asks back.
+ */
+async function callbacks(t, mute = -1) {
   const asked = [];
   let called = () => {};
+  let found = () => {};
+  const probed = new Promise((done) => (found = done));
   const server = createServer((socket) => {
     records(socket, (record) => {
       const r = reader(record);
@@ -337,7 +343,8 @@ async function callbacks(t) {
         results = all(u32(0), opaque(""), u32(1), u32(4), u32(0));
         called();
       }
-      socket.write(marked(all([xid, 1, 0, 0, 0, 0].map(u32), results)));
+      if (proc === mute) return;
+      socket.write(marked(all([xid, 1, 0, 0, 0, 0].map(u32), results)), () => proc || found());
     });
   });
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
@@ -345,6 +352,7 @@ async function callbacks(t) {
   return {
     port: server.address().port,
     asked,
+    probed,
     next: () => new Promise((done) => (called = done)),
   };
 }
@@ -363,6 +371,7 @@ test("NFSv4.0 delegates a file read and asks it back when it changes", async (t)
   const fh = await root(one, l.ticket());
   await root(two, l.ticket());
   const a = await identify(one, "one", cb.port);
+  await cb.probed;
   const b = await identify(two, "two");
 
   const first = opened(await good(one, [PUTFH(fh), OPEN(a, "a", 1)]));
@@ -387,6 +396,100 @@ test("NFSv4.0 delegates a file read and asks it back when it changes", async (t)
   await run(l, "status");
   await outside;
   assert.ok(cb.asked.at(-1).equals(again.delegation));
+});
+
+/** Does `work`, which must not wait the five seconds a client has to answer. */
+const quick = async (what, work) => {
+  const began = performance.now();
+  const result = await work();
+  const took = performance.now() - began;
+  assert.ok(took < 2500, `${what} took ${took} ms`);
+  return result;
+};
+
+test("NFSv4.0 does not wait to hear whether a client can be called", async (t) => {
+  const l = await served(t);
+  const cb = await callbacks(t, 0);
+  const one = await dial(t, l.port);
+  const fh = await root(one, l.ticket());
+  const a = await quick("a new client", () => identify(one, "one", cb.port));
+  const first = opened(await quick("its open", () => good(one, [PUTFH(fh), OPEN(a, "a", 1)])));
+  assert.equal(first.delegation, null, "nothing that could not be asked back");
+});
+
+test("NFSv4.0 serves everyone while a recall is not answered", async (t) => {
+  const l = await served(t);
+  const cb = await callbacks(t, 1);
+  const one = await dial(t, l.port);
+  const two = await dial(t, l.port);
+  const fh = await root(one, l.ticket());
+  await root(two, l.ticket());
+  const a = await identify(one, "one", cb.port);
+  await cb.probed;
+  const b = await identify(two, "two");
+  const first = opened(await good(one, [PUTFH(fh), OPEN(a, "a", 1)]));
+  assert.ok(first.delegation);
+
+  const write2 = [PUTFH(fh), OPEN(b, "a", 2)];
+  const recalled = cb.next();
+  assert.equal((await quick("the open", () => two.compound(write2))).status, 10008);
+  await recalled;
+  await quick("another request", () => good(two, [PUTFH(fh), LOOKUP("a")]));
+  assert.equal(await quick("a command", () => run(l, "status")), 0);
+  assert.equal(cb.asked.length, 1, "asked once");
+
+  // One that never answers loses what it was given.
+  const began = performance.now();
+  let last;
+  do {
+    await new Promise((done) => setTimeout(done, 200));
+    last = (await two.compound(write2)).status;
+  } while (last === 10008 && performance.now() - began < 15000);
+  assert.equal(last, 0, "the file is free again");
+});
+
+test("a file stays open in the server, and its name can still come to mean another", async (t) => {
+  const l = await served(t);
+  const one = await dial(t, l.port);
+  const fh = await root(one, l.ticket());
+  const a = await identify(one, "one");
+  const file = opened(await good(one, [PUTFH(fh), OPEN(a, "a", 2)]));
+  const text = async () => {
+    const r = await good(one, [PUTFH(fh), LOOKUP("a"), read(Buffer.alloc(16), 0, 100)]);
+    r.u32();
+    return r.opaque().toString();
+  };
+  const put = (at, what) => good(one, [PUTFH(fh), LOOKUP("a"), write(file.id, at, what)]);
+  const real = join(l.work, "a");
+  await put(0, "first\n");
+  assert.equal(await text(), "first\n");
+  const opens = () =>
+    spawnSync("/usr/sbin/lsof", ["-nP", "-Fn", real], { encoding: "utf8" }).stdout.includes(real);
+  const mac = process.platform === "darwin";
+  if (mac) assert.ok(opens(), "kept open, so that no open can hold up the next answer");
+
+  // Changed in place, then replaced, beside the server.
+  writeFileSync(real, "longer than before\n");
+  assert.equal(await text(), "longer than before\n");
+  renameSync(real, join(l.work, "old"));
+  writeFileSync(real, "other\n");
+  assert.equal(await text(), "other\n");
+  await put(0, "OTHER");
+  assert.equal(readFileSync(real, "utf8"), "OTHER\n");
+  assert.equal(readFileSync(join(l.work, "old"), "utf8"), "longer than before\n");
+
+  // One that may not be read is refused, open or not.
+  if (process.getuid() !== 0) {
+    chmodSync(real, 0);
+    const refused = await one.compound([PUTFH(fh), LOOKUP("a"), read(Buffer.alloc(16), 0, 9)]);
+    assert.notEqual(refused.status, 0);
+    chmodSync(real, 0o644);
+  }
+  if (mac) {
+    assert.ok(opens());
+    assert.equal(await run(l, "ctl", "drop", "c"), 0);
+    assert.ok(!opens(), "let go of with its checkout");
+  }
 });
 
 // Linux's own client, where the tests may mount as root.
