@@ -223,29 +223,81 @@ priv fn large(path: str) -> bool needs { Disk } {
 priv fn literal(path: str) -> str { path.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?").replace("[", "\\[") }
 
 @derive(std.Json)
-pub struct Why { pub path: str, pub class: str, pub why: str }
+pub struct DecisionRule { pub class: str, pub text: str, pub origin: str }
+
+@derive(std.Json)
+pub struct Decision { pub path: str, pub class: str, pub rule: DecisionRule, pub at: str, pub exists: bool }
+
+pub struct Why { pub decision: Decision, pub why: str }
+
+priv fn default_rule(number: u64) -> DecisionRule {
+    let (class, text) = BUILTINS[number - 1]
+    DecisionRule { class: class.clone(), text: text.clone(), origin: "builtin:$number" }
+}
 
 /// What a path gets, and what decided it.
 pub fn explain(source: str, rules: Vec<Rule>, given: str) -> Why needs { Disk } fails { Refused } {
     let path = std.text.trim_matches(given, "/")
     let real = std.path.join(source, path)
-    let dir = given.ends_with("/") || (kind_of(real) is .Some(k) && k is .Dir)
+    let kind = kind_of(real)
+    let dir = given.ends_with("/") || (kind is .Some(k) && k is .Dir)
     let why: str = ""
     let class = class_of(rules, path, dir)
-    if is_secret(path) && ask(source, ["ls-files", "--error-unmatch", "--", path.clone()])? is .Some(_) {
-        class = tracked_class(rules, path, dir)
-        why = "built-in: a secret that Git tracks: in the checkout, never applied or sent"
-    } else if is_secret(path) { why = "built-in: a secret name, never copied" }
-    else if deciding(rules, path, dir) is .Some(r) { why = "`${r.class} ${r.pattern}` (${r.from})" }
-    else if class == "local" { why = "built-in: the issue ledger" }
-    else if class == "hidden" { why = "built-in: a Python environment or a file manager's own file, left out" }
-    else if in_package_folder(path, dir) { class = "cache"; why = "built-in: a package folder, copied; changes in it are never applied" }
-    else if ask(source, ["check-ignore", "-q", "--", path.clone()])? is .Some(_) {
-        class = if dir { "cache" } else { "local" }
+    let rule = default_rule(7)
+    let at = path.clone()
+    if is_secret(path) {
+        if ask(source, ["ls-files", "--error-unmatch", "--", path.clone()])? is .Some(_) {
+            class = tracked_class(rules, path, dir)
+            why = "built-in: a secret that Git tracks: in the checkout, never applied or sent"
+        } else { why = "built-in: a secret name, never copied" }
+        rule = default_rule(2)
+    } else if deciding(rules, path, dir) is .Some(r) {
+        why = "`${r.class} ${r.pattern}` (${r.from})"
+        rule = DecisionRule { class: class.clone(), text: r.pattern.clone(), origin: rule_origin(source, r)? }
+        let prefix: str = ""
+        for part in std.text.split(path, "/") {
+            if !prefix.is_empty() { prefix.push("/") }
+            prefix.push(part)
+            if matches(r.pattern, prefix, dir || prefix != path) { at = prefix.clone(); break }
+        }
+    } else if class == "local" { why = "built-in: the issue ledger" }
+    else if class == "hidden" {
+        if junk(path) { rule = default_rule(1) }
+        why = "built-in: a Python environment or a file manager's own file, left out"
+    } else if in_package_folder(path, dir) {
+        rule = default_rule(3)
+        class = "cache"
+        let prefix: str = ""
+        for part in std.text.split(path, "/") {
+            if !prefix.is_empty() { prefix.push("/") }
+            prefix.push(part)
+            if is_cache(part) { at = prefix.clone(); break }
+        }
+        why = "built-in: a package folder, copied; changes in it are never applied"
+    } else if ask(source, ["check-ignore", "-q", "--", path.clone()])? is .Some(_) {
+        let prefix: str = ""
+        for part in std.text.split(path, "/") {
+            if !prefix.is_empty() { prefix.push("/") }
+            prefix.push(part)
+            if prefix == path { break }
+            if kind_of(std.path.join(source, prefix)) is .Some(k) && k is .Dir && ask(source, ["check-ignore", "-q", "--", prefix.clone()])? is .Some(_) {
+                at = prefix.clone()
+                break
+            }
+        }
+        rule = default_rule(if dir || at != path { 4 } else { 5 })
+        class = rule.class.clone()
         why = "Git ignores it: in the checkout, and changes to it are never applied"
+    } else if large(real) {
+        rule = default_rule(6)
+        class = rule.class.clone()
+        why = "built-in: a file over 100 MB"
+    } else { why = "no rule: copied, and changes to it are applied" }
+    if class != rule.class {
+        let text = if is_secret(path) { "secret" } else if class == "hidden" { "venvdir" } else { ".beads" }
+        rule = DecisionRule { class: class.clone(), text, origin: "checkout" }
     }
-    else { why = "no rule: copied, and changes to it are applied" }
-    Why { path, class, why }
+    Why { decision: Decision { path, class, rule, at, exists: kind.is_some() }, why }
 }
 
 priv fn in_package_folder(path: str, dir: bool) -> bool {

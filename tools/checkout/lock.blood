@@ -6,17 +6,37 @@ namespace checkout
 // keys in order. With a `.checkout-rules` file, whose rules are in force
 // instead of the project's, it is a hash `ovnfs` would not get.
 
-/// The rules `ovnfs` always has, after all others.
-priv const BUILTINS: [(str, str); 8] = [
+/// The v0.2.6 manifest defaults. The port's extra protections for secrets
+/// and virtual environments are enforced locally, outside the manifest.
+pub const BUILTINS: [(str, str); 7] = [
     ("hidden", ".DS_Store | ._* | Thumbs.db | desktop.ini"),
     ("local", "secret"),
-    ("hidden", "!tracked & (venvdir | dir & (.venv | .tox | .nox))"),
-    ("cache", "cachedir | dir & (node_modules | __pycache__ | .next | .nuxt | .turbo | .gradle | .pytest_cache | .mypy_cache | .ruff_cache)"),
+    ("cache", "cachedir | dir & (node_modules | .venv | __pycache__ | .next | .nuxt | .turbo | .gradle | .pytest_cache | .mypy_cache | .ruff_cache | .tox)"),
     ("cache", "ignored & dir"),
     ("local", "ignored"),
     ("local", "size > 100MB"),
     ("source", "*"),
 ]
+
+/// The origin of a simple rule in a project or user file.
+pub fn rule_origin(source: str, r: Rule) -> str needs { Disk } fails { Refused } {
+    if r.from == "--rule" { return "flag" }
+    let file = if r.from == "~/.o2/ovnfs.yml" { std.path.join(std.sys.Env.var("HOME") ?? "", ".o2/ovnfs.yml") }
+        else if r.from == ".o2/ovnfs.yml" || r.from == ".checkout-rules" { std.path.join(source, r.from) }
+        else { return r.from.clone() }
+    if kind_of(file) is .None { return r.from.clone() }
+    let number: u64 = 0
+    let inside = r.from == ".checkout-rules"
+    for line in std.text.lines(read(file)?) {
+        number += 1
+        if r.from != ".checkout-rules" {
+            if line.starts_with("rules:") { inside = true; continue }
+            if !line.is_empty() && !line.starts_with(" ") { inside = false }
+        }
+        if inside && rule_of_line(line, "") == .Some(go_rule(r.class, "", r.pattern)) { return "${r.from}:$number" }
+    }
+    r.from.clone()
+}
 
 /// A string as Go's `json.Marshal` writes it.
 priv fn go_string(text: str) -> str { std.json.encode(text).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026") }

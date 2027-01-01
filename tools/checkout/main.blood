@@ -394,7 +394,7 @@ priv fn run(c: Cli) -> u8 needs { Disk, std.sys.Stdio, std.sys.Signals, std.sys.
                 let source = std.sys.Fs.resolve(about)?
                 explain(source, rules_of(source, rule.clone())?, words[words.len() - 1])?
             }
-            say(if c.json { std.json.encode(found) } else { "${found.class}\t${found.path}\t${found.why}" })?
+            say(if c.json { std.json.encode(found.decision) } else { "${found.decision.class}\t${found.decision.path}\t${found.why}" })?
         },
         .Ls { dir, idle, no_diff } => {
             // A plain name is a checkout, if there is one; a folder can be given as ./name.

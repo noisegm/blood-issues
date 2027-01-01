@@ -178,6 +178,26 @@ test("ctl answers the admin requests of ovnfs, one by one", (t) => {
   assert.equal(l.run("serve", "status").status, 1);
 });
 
+test("ovnfs v0.2.6 manifest locks and JSON decisions match a Git fixture", (t) => {
+  const l = lab(t, { note: "hello\n", ".gitignore": "out/\n" });
+  l.put("out/test", "temp\n");
+  // Recorded from ovnfs v0.2.6, independently of the encoder below.
+  const lock = () => JSON.parse(l.ok("--json", "plan", ".")).lock;
+  assert.equal(lock(), "sha256:f49a34411ead8f0431dff6357dc10d277d0919e93c3c8cc8b1f21c90a3457a90");
+  const explain = (path, ...args) => JSON.parse(l.ok("--json", "explain", ".", path, ...args));
+  const decision = (path, cls, text, origin, at = path, exists = true) => ({
+    path, class: cls, rule: { class: cls, text, origin }, at, exists,
+  });
+  assert.deepEqual(explain("note"), decision("note", "source", "*", "builtin:7"));
+  assert.deepEqual(explain("missing"), decision("missing", "source", "*", "builtin:7", "missing", false));
+  assert.deepEqual(explain("out/test"), decision("out/test", "cache", "ignored & dir", "builtin:4", "out"));
+  assert.deepEqual(explain("out/gone"), decision("out/gone", "cache", "ignored & dir", "builtin:4", "out", false));
+  assert.deepEqual(explain("note", "--rule", "local note"), decision("note", "local", "note", "flag"));
+  l.put(".o2/ovnfs.yml", "rules: |\n  local note\n");
+  assert.equal(lock(), "sha256:6676c38bf9f4b1be8b544061fc5db7a1cef60e4a2fd0f9a2f9e1ef98bbccaa83");
+  assert.deepEqual(explain("note"), decision("note", "local", "note", ".o2/ovnfs.yml:2"));
+});
+
 test("plan's lock is the hash ovnfs makes of the same rules, caches and env", (t) => {
   const l = lab(t, {
     ".gitignore": "web/out/\n",
@@ -207,10 +227,9 @@ test("plan's lock is the hash ovnfs makes of the same rules, caches and env", (t
   const builtin = [
     ["hidden", ".DS_Store | ._* | Thumbs.db | desktop.ini"],
     ["local", "secret"],
-    ["hidden", "!tracked & (venvdir | dir & (.venv | .tox | .nox))"],
     [
       "cache",
-      "cachedir | dir & (node_modules | __pycache__ | .next | .nuxt | .turbo | .gradle | .pytest_cache | .mypy_cache | .ruff_cache)",
+      "cachedir | dir & (node_modules | .venv | __pycache__ | .next | .nuxt | .turbo | .gradle | .pytest_cache | .mypy_cache | .ruff_cache | .tox)",
     ],
     ["cache", "ignored & dir"],
     ["local", "ignored"],

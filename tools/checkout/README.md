@@ -146,6 +146,13 @@ checkout opens. No rule brings a secret in. A rule inside an ignored folder
 must name the path without `*`.
 
 `explain [DIR|CHECKOUT] PATH` prints the class of a path and what decided it.
+With `--json` the fields are `path`, `class`, `rule`, `at` and `exists`.
+`at` names the matching path, which can be a parent directory.
+Use plain output for the prose explanation that used to appear in `why`.
+The manifest lock uses the seven built-in rules of ovnfs 0.2.6. The port
+still protects secrets and Python environments locally. A matching lock
+does not guarantee identical file handling.
+
 `--take SRC:PATH` copies a file or folder from anywhere to PATH in the checkout,
 where it stays. It does not replace a file that is there, except one that `--with`
 brought. `run` takes `--name`, `--rule` and `--take` too.
