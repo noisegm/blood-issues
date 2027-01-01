@@ -27,6 +27,11 @@ ap.add_argument("current", type=binary)
 ap.add_argument(
     "--baseline", type=binary, help="Earlier Blood build with retained snapshots"
 )
+ap.add_argument(
+    "--baseline-shared",
+    action="store_true",
+    help="Run the earlier build with a shared mount as well",
+)
 ap.add_argument("--rounds", type=int, default=8)
 ap.add_argument("--agents", type=int, default=1)
 ap.add_argument("--flat", action="store_true")
@@ -45,6 +50,12 @@ a.modes = ["ovnfs", "private", "shared"]
 if a.baseline:
     bins["baseline"] = a.baseline
     a.modes.insert(1, "baseline")
+if a.baseline_shared:
+    if not a.baseline:
+        ap.error("--baseline-shared needs --baseline")
+    bins["baseline-shared"] = a.baseline
+    a.modes.insert(2, "baseline-shared")
+SHARED = ("shared", "baseline-shared")
 root = Path(tempfile.mkdtemp(dir="/private/tmp", prefix="bmatch-"))
 src = root / "repo"
 src.mkdir()
@@ -57,6 +68,7 @@ result = {
     "modes": a.modes,
     "rounds": a.rounds,
     "trials": [],
+    "freezes": [],
     "errors": [],
     "versions": {},
     "startup_ms": {},
@@ -81,11 +93,11 @@ def run(mode, *args, check=True, trace=None):
         "TMPDIR": str(root),
         "GIT_CONFIG_NOSYSTEM": "1",
     }
-    if mode in ("baseline", "private", "shared"):
+    if mode in ("baseline", "private", *SHARED):
         env.update(
             CHECKOUTS_STATE=str(home / "state"), CHECKOUTS_DIR=str(home / "views")
         )
-    if mode == "shared":
+    if mode in SHARED:
         env["CHECKOUTS_SHARED_MOUNT"] = "1"
     if trace:
         env["GIT_TRACE2_EVENT"] = str(trace)
@@ -103,6 +115,22 @@ def run(mode, *args, check=True, trace=None):
             (mode, args, p.returncode, p.stderr[:400].replace(str(root), "<tmp>"))
         )
     return p.stdout.strip()
+
+
+# What runs now, for the freezes below.
+running = ["setup", 0, ""]
+finished = threading.Event()
+
+
+def watch():
+    """Opens a file no checkout has anything to do with, and notes when that hangs."""
+    with tempfile.NamedTemporaryFile(dir="/private/tmp", prefix="bwatch-") as file:
+        while not finished.wait(0.01):
+            during = list(running)
+            start = now()
+            os.close(os.open(file.name, os.O_RDONLY))
+            if ms(start) >= 250:
+                result["freezes"].append([*during, *running, ms(start)])
 
 
 def path(i):
@@ -135,6 +163,7 @@ def batch(mode, r, pool, trace=False):
             return value, ms(start)
 
         pending = [pool.submit(one, i) for i in agents]
+        running[:] = [mode, r, key]
         start = now()
         gate.wait()
         values = [p.result() for p in pending]
@@ -174,7 +203,7 @@ def batch(mode, r, pool, trace=False):
             and v.name == names[i]
             and v.stat().st_dev != src.stat().st_dev
         ), v
-        if mode == "shared":
+        if mode in SHARED:
             target = v.readlink()
             assert (
                 target.parent == root / mode / "state/serve/shared"
@@ -240,7 +269,7 @@ def batch(mode, r, pool, trace=False):
     if mode != "ovnfs":
         assert not pending() and not visible()
         assert all(not (state / n).exists() for n in names)
-        if mode == "shared":
+        if mode in SHARED:
             row["stale_handles"] = 0
 
             def exports():
@@ -286,6 +315,8 @@ def batch(mode, r, pool, trace=False):
     )
 
 
+watcher = threading.Thread(target=watch)
+watcher.start()
 try:
     result["git"] = run("git", "--version")
     run("git", "init", "-q")
@@ -331,6 +362,8 @@ try:
                     )
                     raise
 finally:
+    finished.set()
+    watcher.join()
     for mode in a.modes:
         try:
             run(mode, "stop", check=False)
@@ -363,7 +396,16 @@ for mode in a.modes:
     print(
         mode,
         "worst batch (ms)",
-        max(r["total"] for r in group),
+        max(r["total"] for r in result["trials"] if r["mode"] == mode),
+        "phases over a second",
+        sum(
+            r[k] > 1000
+            for r in result["trials"]
+            if r["mode"] == mode
+            for k in r["individual"]
+        ),
+        "freezes of another file begun during it",
+        sum(f[0] == mode for f in result["freezes"]),
         "paths still visible on return",
         sum(len(r["visible_at_return"]) for r in group),
     )
