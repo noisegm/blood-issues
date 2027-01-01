@@ -93,7 +93,9 @@ priv struct DiffReply { changes: Vec<Named>, stat: Vec<Counted>, kept_in_checkou
 /// `checkout diff`.
 pub fn Places.diff(p: Places, r: Record, a: DiffAsked, json: bool, color: bool) needs { Disk, std.sys.Stdio } fails { Refused, std.sys.IoError } {
     if a.name_only && (a.patch || a.binary || a.stat || json) { fail Refused { why: "--name-only cannot be combined with --patch, --binary, --stat or --json", exit: 2 } }
-    let done = p.work_done(r)?
+    // Only request a combined patch when every changed path will be shown.
+    let combine = a.patch && !a.binary && !a.stat && a.paths.is_empty() && wire_mode() && (json || !color)
+    let done = p.work_done(r, combine, p.track_mount(r), false, !a.patch && !a.binary && !a.stat)?
     let changes = under(done.1.clone(), a.paths)
     if !a.paths.is_empty() && changes.is_empty() && !done.1.is_empty() {
         // Paths count from the checkout's root, not from where this is run.
@@ -104,7 +106,7 @@ pub fn Places.diff(p: Places, r: Record, a: DiffAsked, json: bool, color: bool) 
     if json && !a.stat && std.sys.Env.var("CHECKOUTS_JSON") != .Some("native") {
         let reply = "{\"from\":${std.json.encode(a.from)},\"changes\":${std.json.encode(named(changes))}"
         if patch && !changes.is_empty() {
-            let text = p.json_patch(r, done.0, changes, a.binary)?
+            let text = done.3 ?? p.json_patch(r, done.0, changes, a.binary)?
             if !text.is_empty() { reply.push(",\"patch\":${std.json.encode(text)}") }
         }
         say("$reply}")?
@@ -128,7 +130,7 @@ pub fn Places.diff(p: Places, r: Record, a: DiffAsked, json: bool, color: bool) 
     } else if !patch || (wire_mode() && !a.binary) { for c in changes { say("${mark(color, c.kind)}\t${c.path}")? } }
     if patch && !changes.is_empty() {
         if wire_mode() && !a.binary && !color {
-            let text = p.json_patch(r, done.0, changes, false)?
+            let text = done.3 ?? p.json_patch(r, done.0, changes, false)?
             // The captured command stream decodes UTF-8. Pass through the
             // original bytes if decoding would have replaced any of them.
             if text.contains("\u{FFFD}") { p.patch(r, done.0, changes, false, false)? }

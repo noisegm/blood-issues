@@ -19,6 +19,30 @@ pub fn Record.at(r: Record, id: u64) -> Snap fails { Refused } {
     fail Refused { why: "${r.name} has no snapshot $id; `checkout ls ${r.name}` lists them", exit: 1 }
 }
 
+priv fn ref_text(path: str) -> Option<str> needs { Disk } {
+    let .Ok(data) = try std.sys.Fs.read_regular_bounded_nofollow(path, 1_048_576) else { return .None }
+    try std.text.from_utf8_slice(data.view_of())
+}
+
+/// Fresh local checkouts have a detached HEAD or a packed branch with
+/// no loose heads. A commit creates a loose ref. Let Git handle that and
+/// any layout we did not create. Never use the contents of HEAD as a path.
+priv fn starting_head(dir: str, start: str) -> bool needs { Disk } {
+    if kind_of(std.path.join(dir, "commondir")).is_some() || kind_of(std.path.join(dir, "reftable")).is_some() { return false }
+    let head = ref_text(std.path.join(dir, "HEAD")) ?? return false
+    if head == "$start\n" { return true }
+    if !head.starts_with("ref: refs/heads/") || !head.ends_with("\n") { return false }
+    let branch = head[5..head.len()-1].clone()
+    if branch.contains("\n") { return false }
+    let refs = std.path.join(dir, "refs")
+    let heads = std.path.join(refs, "heads")
+    if !(kind_of(refs) is .Some(.Dir)) || !(kind_of(heads) is .Some(.Dir)) { return false }
+    let .Ok(entries) = try std.sys.Fs.list(heads) else { return false }
+    if !entries.is_empty() { return false }
+    let packed = ref_text(std.path.join(dir, "packed-refs")) ?? return false
+    std.text.lines(packed).contains("$start $branch")
+}
+
 /// Brings the commits made in the checkout into our own store, where the agent
 /// cannot change them any more, and gives the one it stands on.
 pub fn Places.commits(p: Places, r: Record) -> str needs { Disk } fails { Refused } {
@@ -26,6 +50,7 @@ pub fn Places.commits(p: Places, r: Record) -> str needs { Disk } fails { Refuse
     let theirs = std.path.join(p.own_folder(r), ".git")
     // A file or link here could name some other repository.
     if !(kind_of(theirs) is .Some(k) && k is .Dir) { fail Refused { why: "$theirs is not the folder this program made", exit: 1 } }
+    if starting_head(theirs, r.start) { return r.start.clone() }
     let ours = p.repo(r)
     // A file-only repair has no new commit to fetch. Ask the same guarded
     // upload-pack for HEAD and only trust an exact match to the starting id.
@@ -39,7 +64,10 @@ pub fn Places.commits(p: Places, r: Record) -> str needs { Disk } fails { Refuse
 }
 
 pub fn Places.snap(p: Places, r: Record, label: str) -> Snap needs { Disk } fails { Refused, std.sys.IoError } {
-    p.keep_tree(r, label, p.snapshot(r)?, p.commits(r)?)?
+    // Both snap and fork hold the checkout lock, so reuse a reviewed
+    // tree or stage the new journal entries against its private index.
+    let tree = if p.track_mount(r) { p.work_done(r, false, true)?.0 } else { p.snapshot(r)? }
+    p.keep_tree(r, label, tree, p.commits(r)?)?
 }
 
 /// Save the exact tree examined by apply, even if the checkout changes later.

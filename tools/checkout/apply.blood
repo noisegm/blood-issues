@@ -4,19 +4,30 @@ namespace checkout
 /// is one, since an agent's copy would overwrite what others wrote meanwhile.
 priv fn is_local(r: Record, path: str) -> bool { class_of(r.rules, path, false) != "source" }
 
-/// Only the private index is authoritative. The working tree can change after
-/// review, so ask Git for tracked edits, deletions and untracked files each time.
+/// A private index and tree plus the paths to check before reusing them.
+/// Older reviews and checkouts with extra files use Git discovery.
 @derive(std.Json)
 priv struct Review {
     checked: i64
     index: str
     base: str
+    // A preview has a patch but the index is still at the lower tree.
+    preview: bool = false
+    subtrees: Vec<str> = []
+    cursor: u64 = 0
+    // Empty until a staged patch or preview requires a tree.
     tree: str
     changes: Vec<Change>
+    watch: Vec<str> = []
+    below: str = ""
+    gone: str = ""
+    // Only set on a known lower index with no tracked ._* files.
+    untracked_sidecars: bool = false
+    patch: Option<str> = .None
 }
 
-priv fn index_key(repo: Repo) -> Option<str> needs { Disk } {
-    let bytes = try std.sys.Fs.read(std.path.join(repo.store, "index"))
+pub fn index_key(store: str) -> Option<str> needs { Disk } {
+    let bytes = try std.sys.Fs.read(std.path.join(store, "index"))
     let .Ok(data) = bytes else { return .None }
     .Some(hex(std.crypto.sha256(data.view_of())[0..32]))
 }
@@ -24,8 +35,51 @@ priv fn index_key(repo: Repo) -> Option<str> needs { Disk } {
 priv fn reviewed(repo: Repo, base: str, file: str) -> Option<Review> needs { Disk } fails { Refused } {
     let .Ok(text) = try read(file) else { return .None }
     let .Ok(last) = try std.json.decode<Review>(text) else { return .None }
-    if last.base != base || index_key(repo) != .Some(last.index.clone()) { return .None }
-    .Some(last.clone())
+    if index_key(repo.store) != .Some(last.index.clone()) { return .None }
+    if last.base == base { return .Some(last.clone()) }
+    // A successful apply can advance the base to the exact reviewed tree.
+    if last.tree != base { return .None }
+    .Some(Review { checked: last.checked, index: last.index.clone(), base: base.clone(), tree: base.clone(), changes: [], watch: last.watch.clone(), below: last.below.clone(), gone: last.gone.clone(), cursor: last.cursor, untracked_sidecars: last.untracked_sidecars })
+}
+
+/// Seed only from a complete tracked copy. A slash suffix marks a
+/// directory, including the root, so additions and renames invalidate it.
+pub fn Repo.seed_review(repo: Repo, base: str, paths: Vec<str>, checked: i64, below: str = "", untracked_sidecars: bool = false) needs { Disk } {
+    let index = index_key(repo.store) ?? return
+    let watch: Vec<str> = ["/"]
+    let dirs: Map<str, bool> = Map.new()
+    for path in paths {
+        let above = std.path.parent(path) ?? ""
+        while !above.is_empty() && !dirs.contains(above) {
+            dirs.insert(above.clone(), true)
+            watch.push("$above/")
+            above = std.path.parent(above) ?? ""
+        }
+    }
+    for path in paths { watch.push(path.clone()) }
+    let review = Review { checked, index, base: base.clone(), tree: base.clone(), changes: [], watch, below: below.clone(), untracked_sidecars }
+    let _ = try write(std.path.join(repo.store, "review.json"), std.json.encode(review))
+}
+
+/// A directory change needs Git's discovery and ignore rules. For ordinary
+/// in-place edits only the touched files need to enter the private index.
+/// ctime catches chmod and editors that restore the original mtime.
+priv fn Repo.edits(repo: Repo, last: Review) -> Option<Vec<str>> needs { Disk } {
+    if last.watch.is_empty() { return .None }
+    let edits: Vec<str> = []
+    for path in last.watch {
+        let dir = path.ends_with("/")
+        let rel = if dir { path[0..path.len()-1].clone() } else { path.clone() }
+        let full = if rel.is_empty() { repo.tree.clone() } else { std.path.join(repo.tree, rel) }
+        let .Ok(st) = try std.sys.Fs.lstat(full) else { return .None }
+        if dir {
+            if !(st.kind is .Dir) || st.changed.ns >= last.checked { return .None }
+        } else if st.changed.ns >= last.checked {
+            if !(st.kind is .File) || path.ends_with(".gitignore") || path.ends_with(".gitattributes") { return .None }
+            edits.push(path.clone())
+        }
+    }
+    .Some(edits)
 }
 
 /// Git can consider equal-size edits clean when an editor restores the
@@ -49,32 +103,225 @@ priv fn Repo.review_dirty(repo: Repo, since: i64) -> bool needs { Disk } fails {
     dirty
 }
 
-/// What was changed in the checkout, and how many changes stay there.
-pub fn Places.work_done(p: Places, r: Record) -> (str, Vec<Change>, u64) needs { Disk } fails { Refused } {
-    let repo = p.repo(r)
-    let file = std.path.join(repo.store, "review.json")
-    let copied = !r.lazy && r.nested.is_empty()
-    let prior: Option<Review> = if copied { reviewed(repo, r.base, file)? } else { .None }
-    let checked = now_ns()
-    if copied {
-        let since = match prior { .Some(last) => last.checked, .None => modified(std.path.join(repo.store, "index")) ?? 0 }
-        if repo.review_dirty(since)? { prior = .None }
-    }
-    let now = match prior { .Some(last) => last.tree.clone(), .None => p.snapshot(r)? }
-    let changes: Vec<Change> = match prior {
-        .Some(last) => last.changes.clone(),
-        .None => if now == r.base { [] } else { repo.changes(r.base, now)? },
-    }
-    if copied && prior.is_none() {
-        if index_key(repo) is .Some(index) {
-            let review = Review { checked, index, base: r.base.clone(), tree: now.clone(), changes: changes.clone() }
-            let _ = try write(file, std.json.encode(review))
+/// Reuse the private mounted index only while it describes the same lower
+/// tree. The deletion log can grow without touching any upper directory.
+priv fn Repo.update_upper(repo: Repo, r: Record, last: Option<Review>, gone: str, mut watch: Vec<str>) -> bool needs { Disk } fails { Refused } {
+    let reset = true
+    if last is .Some(old) && old.below == r.below {
+        reset = old.tree != r.below
+        if old.gone == gone && repo.edits(old) is .Some(paths) {
+            if paths.is_empty() { return false }
+            // Previously ignored files need normal ignore processing.
+            let tracked: Map<str, bool> = Map.new()
+            for c in old.changes { if c.kind == "M" || c.kind == "A" { tracked.insert(c.path.clone(), true) } }
+            let all = true
+            for path in paths { if !tracked.contains(path) { all = false; break } }
+            if all {
+                repo.restage(paths)?
+                watch = old.watch.clone()
+                return true
+            }
         }
     }
+    watch = repo.upper_watch()
+    // A single file copied up over the clean lower tree can be addressed
+    // literally. Let normal discovery handle ignored and unusual paths.
+    if !reset && gone.is_empty() {
+        // macOS can create ._name alongside name. The private exclude
+        // file ignores ._* unless tracked or overridden by a .gitignore.
+        // Keep watching both files even when staging only the visible one.
+        let skip = last is .Some(seed) && seed.untracked_sidecars &&
+            [path.clone() for path in watch if path.ends_with(".gitignore")].is_empty()
+        let files = [path.clone() for path in watch if !path.ends_with("/") &&
+            !(skip && (std.path.file_name(path) ?? "").starts_with("._"))]
+        if files.len() == 1 {
+            let one = repo.try_git(["-c", "core.checkStat=default", "-c", "core.trustctime=true", "add", "--ignore-removal", "--", files[0].clone()])?
+            if one.0 == 0 { return true }
+        }
+    }
+    repo.stage_upper(r.below, items(gone), reset)?
+    true
+}
+
+priv fn Repo.restage(repo: Repo, paths: Vec<str>) needs { Disk } fails { Refused } {
+    // Force a content check even if the editor restored the original mtime.
+    let _ = if paths.len() == 1 { repo.git(["add", "--renormalize", "--", paths[0].clone()])? }
+    else { repo.feed(["add", "--renormalize", "--pathspec-from-file=-", "--pathspec-file-nul"], paths)? }
+}
+
+/// The current tree, visible changes, local count, optional patch and
+/// Git version when queried concurrently with the tree for apply.
+pub fn Places.work_done(p: Places, r: Record, patch: bool = false, mounted: bool = false, applying: bool = false, names_only: bool = false) -> (str, Vec<Change>, u64, Option<str>, Option<str>) needs { Disk } fails { Refused } {
+    let repo = p.repo(r)
+    if mounted { repo.tree = p.upper(r.name) }
+    let file = std.path.join(repo.store, "review.json")
+    let copied = !r.lazy && r.nested.is_empty()
+    let prior: Option<Review> = if copied || mounted { reviewed(repo, r.base, file)? } else { .None }
+    let checked = now_ns()
+    let updated: Option<str> = .None
+    let combined: Option<str> = .None
+    let watch: Vec<str> = []
+    let gone = ""
+    let cursor: u64 = 0
+    let staged = false
+    let combine = false
+    if mounted {
+        let log = p.gone_file(r.name)
+        if kind_of(log).is_some() { gone = read(log)? }
+        if prior is .Some(old) && old.preview {
+            if old.gone == gone && old.below == r.below && repo.edits(old) is .Some(paths) && paths.is_empty() {
+                if patch || names_only { return ("", old.changes.clone(), 0, old.patch.clone(), .None) }
+                let subtrees: Vec<str> = []
+                if old.changes.len() == 1 && repo.save_preview(r.base, old.changes[0], mut subtrees) is .Some(tree) {
+                    let finished = old.clone()
+                    finished.subtrees = subtrees
+                    finished.preview = false
+                    finished.tree = tree.clone()
+                    if index_key(repo.store) is .Some(key) {
+                        finished.index = key.clone()
+                        let _ = try write(file, std.json.encode(finished))
+                    }
+                    return (tree.clone(), old.changes.clone(), 0, .None, .None)
+                }
+                // Recheck the staged result, including Git clean filters,
+                // before using it to write the source or retain history.
+                repo.restage([old.changes[0].path.clone()])?
+                let result = repo.snapshot_review(r.base, applying)?
+                let changes = parse_changes(result.1)?
+                let finished = old.clone()
+                finished.preview = false
+                finished.tree = result.0.clone()
+                if std.json.encode(changes) != std.json.encode(old.changes) { finished.patch = .None }
+                finished.changes = changes.clone()
+                if index_key(repo.store) is .Some(key) {
+                    finished.index = key.clone()
+                    let _ = try write(file, std.json.encode(finished))
+                }
+                return (result.0.clone(), changes, 0, .None, result.2.clone())
+            }
+        }
+        if prior is .Some(seed) && seed.untracked_sidecars && seed.below == r.below &&
+            gone.is_empty() && seed.gone.is_empty() && (seed.cursor > 0 || seed.watch.len() == 1) &&
+            repo.touches(r.ident(), seed.watch, seed.checked, seed.cursor, mut watch, mut cursor) is .Some(touched) {
+            let paths = [t.path.clone() for t in touched]
+            // Preview data was never staged. Include it when a second
+            // path arrives, even though its first touch precedes the cursor.
+            if seed.preview && !paths.contains(seed.changes[0].path) { paths.push(seed.changes[0].path.clone()) }
+            if (patch || names_only) && paths.len() == 1 && seed.base == r.below &&
+                (seed.preview || seed.tree == r.below) && !is_local(r, touched[0].path) &&
+                repo.preview(r, touched[0]) is .Some(pair) {
+                let review = Review { checked, cursor, index: seed.index.clone(), base: r.base.clone(), tree: "", preview: true, changes: [pair.0.clone()], watch, below: r.below.clone(), untracked_sidecars: true, patch: .Some(pair.1.clone()) }
+                let _ = try write(file, std.json.encode(review))
+                return ("", review.changes.clone(), 0, review.patch.clone(), .None)
+            }
+            repo.restage(paths)?
+            staged = true
+        } else {
+            if prior is .Some(old) && old.preview {
+                prior = .Some(Review { index: old.index.clone(), checked: 0, base: r.base.clone(), tree: r.base.clone(), changes: [], below: old.below.clone(), watch: ["/"], untracked_sidecars: old.untracked_sidecars })
+            }
+            staged = repo.update_upper(r, prior, gone, mut watch)?
+        }
+        combine = patch
+    } else if copied {
+        let since = match prior { .Some(last) => last.checked, .None => modified(std.path.join(repo.store, "index")) ?? 0 }
+        let edits: Option<Vec<str>> = match prior { .Some(last) => repo.edits(last), .None => .None }
+        if edits is .Some(paths) {
+            if !paths.is_empty() {
+                if prior is .Some(last) {
+                    watch = last.watch.clone()
+                    combine = patch && paths.len() == 1 && !is_local(r, paths[0]) &&
+                        (last.tree == r.base || (last.changes.len() == 1 && last.changes[0].path == paths[0]))
+                }
+                repo.restage(paths)?
+                staged = true
+            }
+        } else if repo.review_dirty(since)? { prior = .None }
+    }
+    if staged {
+        if combine && mounted {
+            let both = repo.git(review_args(r.base))?
+            updated = .Some(if both.is_empty() { r.base.clone() } else { "" })
+            combined = .Some(both)
+        } else if combine {
+            let result = repo.write_tree_with(review_args(r.base))?
+            updated = .Some(result.0.clone())
+            combined = .Some(result.1.clone())
+        } else { updated = .Some(std.text.trim(repo.git(["write-tree"])?)) }
+        prior = .None
+    }
+    let now = match prior { .Some(last) => last.tree.clone(), .None => updated ?? p.snapshot(r)? }
+    let rendered: Option<str> = .None
+    let changes: Vec<Change> = []
+    if prior is .Some(last) {
+        changes = last.changes.clone()
+        if mounted && patch { rendered = last.patch.clone() }
+    }
+    else if now != r.base && combined is .Some(both) {
+        // --raw -z separates paths with NUL and ends the records with
+        // another NUL before the patch. Both describe the staged bytes.
+        let boundary: Option<u64> = try both.find("\0\0")
+        if boundary is .Some(end) {
+            changes = parse_changes(both[0..end].clone())?
+            rendered = .Some(wire_patch(both[end+2..both.len()].clone()))
+        } else {
+            if now.is_empty() { now = std.text.trim(repo.git(["write-tree"])?) }
+            changes = repo.changes(r.base, now)?
+        }
+    } else if now != r.base { changes = repo.changes(r.base, now)? }
     let out: Vec<Change> = []
     let local: u64 = 0
     for c in changes { if is_local(r, c.path) { local += 1 } else { out.push(c.clone()) } }
-    (now, out, local)
+    if local > 0 { rendered = .None }
+    // A complete wire patch needs no tree object. Materialize one for
+    // apply, path filters, raw-byte rendering, or a patch too large to cache.
+    let version: Option<str> = .None
+    let ready = patch && rendered is .Some(text) && text.len() <= 1_048_576 && !text.contains("\u{FFFD}")
+    if now.is_empty() && !ready {
+        if applying && out.len() == 1 && out[0].kind == "M" {
+            let result = repo.write_tree_with(["version"])?
+            now = result.0.clone()
+            version = .Some(std.text.trim(result.1))
+        } else { now = std.text.trim(repo.git(["write-tree"])?) }
+        if prior is .Some(last) {
+            let finished = last.clone()
+            finished.tree = now.clone()
+            if index_key(repo.store) is .Some(index) {
+                finished.index = index.clone()
+                let _ = try write(file, std.json.encode(finished))
+            }
+        }
+    }
+    if (copied || mounted) && prior.is_none() {
+        if index_key(repo.store) is .Some(index) {
+            let review = Review { checked, cursor, untracked_sidecars: cursor > 0, index, base: r.base.clone(), tree: now.clone(), changes: changes.clone(), watch, below: r.below.clone(), gone }
+            if mounted && rendered is .Some(text) && text.len() <= 1_048_576 { review.patch = .Some(text.clone()) }
+            let _ = try write(file, std.json.encode(review))
+        }
+    }
+    (now, out, local, rendered, version)
+}
+
+/// The cached Git diff proves which objects a snapshot added to its
+/// lower tree. Never assume Git wrote a private blob if an alternate had it.
+pub fn Repo.has_delta(repo: Repo, base: str, tree: str) -> bool needs { Disk } {
+    if tree == base { return true }
+    let .Ok(text) = try read(join(repo.store, "review.json")) else { return false }
+    let .Ok(review) = try std.json.decode<Review>(text) else { return false }
+    if review.preview || review.base != base || review.tree != tree || review.changes.is_empty() { return false }
+    let ids: Vec<str> = [tree.clone()]
+    for c in review.changes {
+        if c.after == "160000" { return false }
+        if c.path.contains("/") {
+            if review.changes.len() != 1 || review.subtrees.len() + 1 != std.text.split(c.path, "/").len() { return false }
+            for id in review.subtrees { ids.push(id.clone()) }
+        }
+        if c.kind != "D" { ids.push(c.blob.clone()) }
+    }
+    for id in ids {
+        if id.len() != 40 || !(kind_of("${repo.store}/objects/${id[0..2]}/${id[2..40]}") is .Some(.File)) { return false }
+    }
+    true
 }
 
 /// Prints the changed lines of these changes.
@@ -96,7 +343,10 @@ pub fn Places.json_patch(p: Places, r: Record, now: str, changes: Vec<Change>, b
     args.push(now.clone())
     args.push("--")
     for c in changes { args.push(c.path.clone()) }
-    let text = p.repo(r).git(args)?
+    wire_patch(p.repo(r).git(args)?)
+}
+
+priv fn wire_patch(text: str) -> str {
     let out: str = ""
     let headers = true
     for line in std.text.lines(text) {
@@ -134,19 +384,26 @@ pub struct Outcome {
 /// conflict markers in the folder. With `atomic` nothing is written to the
 /// folder unless all of it merges, and the markers go in the checkout.
 pub fn Places.apply(p: Places, r: Record, dry: bool, force: bool, atomic: bool) -> Outcome needs { Disk } fails { Refused, std.sys.IoError } {
-    // Two checkouts of one folder merge into it one after the other.
-    let lock = wait_turn(std.path.join(p.state, "apply.lock"))?
-    defer std.sys.Fs.close_quiet(move lock)
     let record = r.clone()
     if record.lazy && p.linked(record.source)?.is_some() { fail Refused { why: "${r.name} is a checkout on another machine; `checkout push ${r.name}` puts the changes there", exit: 1 } }
     let mine = p.repo(record)
-    let done = p.work_done(record)?
+    let mounted = p.track_mount(record)
+    let done = p.work_done(record, false, mounted, true)?
     let theirs = done.0
     let still = marked(mine, done.1, record.unresolved)?
     if !still.is_empty() { fail Refused { why: "conflict markers are left in ${std.text.join(still, ", ")}; resolve them in ${record.path} first", exit: 1 } }
     for c in done.1 {
         if c.before == "160000" || c.after == "160000" { fail Refused { why: "${c.path} is a repository of its own, which cannot be applied", exit: 1 } }
     }
+    // Review and Git version discovery use only the private checkout.
+    // Serialize source validation, snapshot allocation and publication.
+    let version = done.4.clone()
+    if mounted && version.is_none() && done.1.len() == 1 && done.1[0].kind == "M" {
+        version = .Some(std.text.trim(mine.git(["version"])?))
+    }
+    // Two checkouts of one folder merge into it one after the other.
+    let lock = wait_turn(std.path.join(p.state, "apply.lock"))?
+    defer std.sys.Fs.close_quiet(move lock)
     let out = Outcome { snapshot: theirs.clone(), written: [], marked: [], clashing: [] }
     if !dry && wire_mode() {
         let snap = p.keep_tree(record, "apply", theirs, p.commits(record)?)?
@@ -168,8 +425,8 @@ pub fn Places.apply(p: Places, r: Record, dry: bool, force: bool, atomic: bool) 
     // A reviewed regular-file edit already has the desired blob in the
     // private index. Compare the source to the original blob and mode before
     // using that index. All other cases keep the three-way merge below.
-    if !record.lazy && changed.len() == 1 && waiting.is_empty() && real.matches_original(changed[0])? {
-        real.require_merge_git()?
+    if (!record.lazy || mounted) && changed.len() == 1 && waiting.is_empty() && real.matches_original(changed[0])? {
+        real.require_merge_git(version)?
         out.written = changed.clone()
         if dry { return out }
         let direct = Repo { store: mine.store.clone(), tree: record.source.clone() }
@@ -196,7 +453,7 @@ pub fn Places.apply(p: Places, r: Record, dry: bool, force: bool, atomic: bool) 
     let wanted = if clean { theirs.clone() } else {
         real.with(base, [(c.path.clone(), c.after.clone(), c.blob.clone()) for c in changed])?
     }
-    let merged: (str, Vec<str>) = if clean { real.require_merge_git()?; (wanted.clone(), []) } else { real.merge(base, folder_now, wanted)? }
+    let merged: (str, Vec<str>) = if clean { real.require_merge_git(version)?; (wanted.clone(), []) } else { real.merge(base, folder_now, wanted, version)? }
     let texts: Vec<str> = []
     let stuck: Vec<str> = []
     let mixed: Vec<Change> = []
@@ -301,16 +558,16 @@ priv fn merges_by_name(version: str) -> bool {
     major > 2 || (major == 2 && minor >= 50)
 }
 
-priv fn Repo.require_merge_git(r: Repo) needs { Disk } fails { Refused } {
+priv fn Repo.require_merge_git(r: Repo, known: Option<str> = .None) needs { Disk } fails { Refused } {
     // Older versions ignore `merge.renames` here, and would carry an edit made in
     // the folder over to the name that the checkout gave the file.
-    let version = std.text.trim(r.git(["version"])?)
+    let version = known ?? std.text.trim(r.git(["version"])?)
     if !merges_by_name(version) { fail Refused { why: "apply needs Git 2.50 or newer, and this is $version" } }
 }
 
 /// Merges two trees: the result, and the paths that conflict.
-pub fn Repo.merge(r: Repo, base: str, folder_side: str, checkout_side: str) -> (str, Vec<str>) needs { Disk } fails { Refused } {
-    r.require_merge_git()?
+pub fn Repo.merge(r: Repo, base: str, folder_side: str, checkout_side: str, known: Option<str> = .None) -> (str, Vec<str>) needs { Disk } fails { Refused } {
+    r.require_merge_git(known)?
     let done = r.try_git(["merge-tree", "--write-tree", "-z", "--name-only", "--no-messages", "--merge-base=$base", folder_side.clone(), checkout_side.clone()])?
     let parts = items(done.1)
     if done.0 > 1 || parts.is_empty() { fail Refused { why: "git merge-tree: ${std.text.trim(done.2)}" } }

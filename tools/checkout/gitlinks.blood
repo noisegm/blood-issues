@@ -17,10 +17,37 @@ priv fn common_dir(source: str) -> Option<str> needs { Disk } fails { Refused } 
     .Some(std.text.trim(found))
 }
 
+/// Accept only the literal booleans written by git init. The checkout
+/// remote include has no carried settings when entirely generated. Let Git parse any other config.
+pub fn plain_core(common: str) -> Option<str> needs { Disk } {
+    let .Ok(raw) = try read(std.path.join(common, "config")) else { return .None }
+    let text = raw.clone()
+    let include = "\n[include]\n\tpath = ovnfs-remotes\n"
+    if text.ends_with(include) {
+        let .Ok(file) = try read(std.path.join(common, REMOTES)) else { return .None }
+        if !generated_remotes(file) { return .None }
+        text = text[0..text.len()-include.len()].clone()
+    }
+    if !text.starts_with("[core]\n") { return .None }
+    let lines = ""
+    for line in std.text.lines(text[7..text.len()]) {
+        if line == "\trepositoryformatversion = 0" || line == "\tbare = false" { continue }
+        let pair = std.text.split(line, " = ")
+        if pair.len() != 2 || !(pair[1] == "true" || pair[1] == "false") { return .None }
+        if !(pair[0] == "\tfilemode" || pair[0] == "\tignorecase" || pair[0] == "\tprecomposeunicode" || pair[0] == "\tlogallrefupdates") { return .None }
+        lines.push("$line\n")
+    }
+    .Some(lines)
+}
+
 /// Copies the folder's own Git settings, as they are now, into the checkout's:
 /// who commits, the remotes, aliases and the rest. What says where a repository
 /// is and what we set for ours stays ours, and no password goes along.
 pub fn carry_config(source: str, to: str, common: str) needs { Disk } fails { Refused } {
+    if plain_core(common) is .Some(lines) {
+        if !lines.is_empty() { write(to, "${read(to)?}\n[core]\n$lines")? }
+        return
+    }
     let listed = ask(source, ["config", "--file", std.path.join(common, "config"), "--includes", "--list", "-z"])? ?? return
     // A freshly created repository normally carries only core booleans.
     // Keep arbitrary settings on Git's own parser and quoting path.
@@ -87,6 +114,34 @@ priv fn simple_path(path: str) -> bool {
     true
 }
 
+priv fn remote_section(name: str, path: str) -> str {
+    "[remote \"ovnfs/$name\"]\n\turl = ${std.json.encode(path)}\n\tfetch = +HEAD:refs/remotes/ovnfs/$name/HEAD\n\ttagOpt = --no-tags\n"
+}
+
+/// Only recognize complete sections that round-trip through our writer.
+/// Git handles edited settings, duplicates and other quoting styles.
+priv fn generated_remotes(text: str) -> bool {
+    if text.is_empty() { return true }
+    let lines = std.text.split(text, "\n")
+    if lines.len() % 4 != 1 || !text.ends_with("\n") { return false }
+    let prefix = "[remote \"ovnfs/"
+    let url = "\turl = "
+    let names: Map<str, bool> = Map.new()
+    let canonical = ""
+    for i in 0..(lines.len()-1)/4 {
+        let head = lines[4*i].clone()
+        let field = lines[4*i+1].clone()
+        if !head.starts_with(prefix) || head.len() <= prefix.len()+2 || !field.starts_with(url) { return false }
+        let name = head[prefix.len()..head.len()-2].clone()
+        if !is_name(name) || names.contains(name) { return false }
+        names.insert(name.clone(), true)
+        let .Ok(path) = try std.json.decode<str>(field[url.len()..field.len()].clone()) else { return false }
+        if !simple_path(path) { return false }
+        canonical.push(remote_section(name, path))
+    }
+    canonical == text
+}
+
 pub fn Places.link_git(p: Places, r: Record, common_path: str = "") needs { Disk } fails { Refused } {
     let theirs = p.own_git(r)
     let config = std.path.join(theirs, "config")
@@ -111,8 +166,9 @@ pub fn Places.link_git(p: Places, r: Record, common_path: str = "") needs { Disk
     let file = std.path.join(common, REMOTES)
     let remote = "remote.ovnfs/${r.name}"
     let fetch = "+HEAD:refs/remotes/ovnfs/${r.name}/HEAD"
-    if simple_path(r.path) && (kind_of(file) is .None || read(file)?.is_empty()) {
-        write(file, "[remote \"ovnfs/${r.name}\"]\n\turl = ${std.json.encode(r.path)}\n\tfetch = $fetch\n\ttagOpt = --no-tags\n")?
+    let existing = if kind_of(file) is .None { "" } else { read(file)? }
+    if simple_path(r.path) && !existing.contains("[remote \"ovnfs/${r.name}\"]") && generated_remotes(existing) {
+        write(file, "$existing${remote_section(r.name, r.path)}")?
     } else {
         config_set(file, "$remote.url", r.path)?
         config_set(file, "$remote.fetch", fetch)?
@@ -135,14 +191,27 @@ pub fn Places.link_git(p: Places, r: Record, common_path: str = "") needs { Disk
 /// Takes the remote of a checkout that goes away out of its folder's
 /// repository, with what was fetched from it.
 pub fn Places.unlink_git(p: Places, r: Record) needs { Disk } fails { Refused } {
-    let common = common_dir(r.source)? ?? return
+    let git = std.path.join(r.source, ".git")
+    let common = if kind_of(git) is .Some(.Dir) && kind_of("$git/commondir").is_none() { git.clone() }
+        else { common_dir(r.source)? ?? return }
     let file = std.path.join(common, REMOTES)
     if kind_of(file).is_none() { return }
     let lock = wait_turn(std.path.join(p.state, "remotes.lock"))?
     defer std.sys.Fs.close_quiet(move lock)
-    let url = ask(".", ["config", "--file", file.clone(), "--get", "remote.ovnfs/${r.name}.url"])? ?? return
-    // Another place of checkouts may have one of the same name.
-    if std.text.trim(url) != r.path { return }
-    let _ = ask(".", ["config", "--file", file.clone(), "--remove-section", "remote.ovnfs/${r.name}"])?
-    let _ = ask(r.source, ["update-ref", "--no-deref", "-d", "refs/remotes/ovnfs/${r.name}/HEAD"])?
+    let section = remote_section(r.name, r.path)
+    if kind_of(file) is .Some(.File) && (try read(file)) is .Ok(text) && text.contains(section) && generated_remotes(text) {
+        write(file, text.replace(section, ""))?
+    } else {
+        let url = ask(".", ["config", "--file", file.clone(), "--get", "remote.ovnfs/${r.name}.url"])? ?? return
+        // Another place of checkouts may have one of the same name.
+        if std.text.trim(url) != r.path { return }
+        let _ = ask(".", ["config", "--file", file.clone(), "--remove-section", "remote.ovnfs/${r.name}"])?
+    }
+    // Most generated remotes were never fetched. Only skip Git when the
+    // files backend has neither the ref nor its log and no packed refs.
+    let target = "refs/remotes/ovnfs/${r.name}/HEAD"
+    if kind_of("$common/refs") is .Some(.Dir) && kind_of("$common/reftable").is_none() &&
+        kind_of("$common/packed-refs").is_none() && kind_of("$common/$target").is_none() &&
+        kind_of("$common/logs/$target").is_none() { return }
+    let _ = ask(r.source, ["update-ref", "--no-deref", "-d", target])?
 }

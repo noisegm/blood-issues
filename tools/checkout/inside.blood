@@ -15,8 +15,7 @@ priv fn Places.ours(p: Places) -> Vec<Ours> needs { Disk } fails { Refused, std.
     let work: Option<str> = try std.sys.Fs.resolve(std.path.parent(p.work) ?? "/")
     let real = match work { .Some(above) => std.path.join(above, std.path.file_name(p.work) ?? ""), .None => p.work.clone() }
     let out: Vec<Ours> = [Ours { at: m.dir.clone(), what: m.what.clone() } for m in p.kept_mounts()?]
-    for h in p.records()? {
-        if !h.open { continue }
+    for h in p.records(true)? {
         out.push(Ours { at: h.record.path.clone(), what: h.record.name.clone() })
         out.push(Ours { at: std.path.join(real, h.record.name), what: h.record.name.clone() })
     }
@@ -65,7 +64,9 @@ pub fn Places.checkout_at(p: Places, path: str) -> Option<str> needs { Disk } fa
     if inside.what == ALL {
         let first = std.text.split(inside.rest, "/")[0].clone()
         if first.is_empty() { fail Refused { why: "$path holds every checkout; name one" } }
-        return .Some(first)
+        let name = listing_name(first)
+        if name != first && p.record(name)?.listing_key() != first { fail Refused { why: "stale checkout at $path" } }
+        return .Some(name)
     }
     .Some(inside.what.clone())
 }

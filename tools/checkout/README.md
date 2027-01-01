@@ -24,18 +24,75 @@ what we use `ovnfs` for.
 
 ## How it works
 
-- **Repeat reviews of a local copy** reuse the last tree and changes if the
-  base, private index and Git working tree still agree. An edit, new file,
-  deletion or changed index triggers a new snapshot. Nested repositories
-  and mounted checkouts keep their existing snapshot paths. For a single
+- **Automatic local copies on macOS** use one inventory when every file is
+  tracked. Small, dense directories use batched copies. For a complete
+  copy of up to 16 MiB, Blood can reuse the private index after checking
+  file bytes and executable bits. Git reports the source layout and current
+  refs in parallel. Blood initializes the private store once and clones it
+  before adding checkout-specific settings. Each checkout gets its own index.
+  Later copies of the same listing recheck source metadata and inspect the
+  destination only for changed source timestamps. A verified tree can be
+  reused when it is still the tree at HEAD. A mismatch, link or attributes
+  file returns to Git capture. Repositories with untracked or ignored paths
+  still use Git discovery and the normal exclusion rules.
+- **Repeat reviews of a local copy** reuse the private tree and changes.
+  A complete tracked copy records its paths and parent directories. Reviews
+  check their metadata and the private index digest. Ordinary in-place edits
+  stage just the changed paths. For one tracked edit, an unfiltered plain
+  or JSON patch can get the change list and patch together while Git writes
+  the tree from the same private index. Additions, renames, deletions and
+  changed indexes use Git discovery. Each review still reads metadata for
+  each watched path.
+- **Opening a mounted checkout** uses two concurrent Git queries for a
+  standard repository with simple settings and an index up to 128 KiB.
+  One returns HEAD, its tree and refs. The other lists tracked and untracked
+  paths. A tracked-only checkout can initialize two independent Git stores
+  from one index read. Other layouts use Git discovery.
+  Blood checks up to 16 MiB of regular files against their index entries.
+  Later opens check nanosecond change timestamps and verify changed bytes.
+  A verified tree still at HEAD can skip staging and writing a tree. Small
+  changes under 16 KiB can be checked again on the next open to avoid
+  rewriting the timestamp cache. Dirty files still use Git capture.
+- **Mount access on macOS** uses the system mount table with MNT_NOWAIT
+  through a small C binding. This avoids launching /sbin/mount on each
+  review. The existing mount command remains the fallback. Each private
+  mount still uses mount_nfs. An existing shared mount avoids that step.
+- **Mounted diff and apply** save a byte cursor in the checkout review.
+  The server records the first write per file between flushes, including
+  subsequent edits to files already in the writable layer. A new review
+  consumes the suffix, checks known paths for direct backing edits and
+  lists changed directories. A gap, structural change or log reaching
+  64 KiB sends the review through ordinary discovery. The journal is
+  an optimization and never supplies file contents.
+  An eligible single tracked replacement can render a patch directly.
+  For ordinary SHA-1 v2 indexes up to 128 KiB, Blood can build the changed
+  blob and ancestor trees, verify the original root, then publish the
+  updated index. Loose objects larger than 65,535 bytes, unsupported
+  modes, filters and other layouts use Git. Linked checkouts, borrowed
+  paths and nested repositories keep their separate snapshot handling.
+- **Applying a local or eligible mounted checkout** checks for an unchanged
+  detached HEAD or packed branch locally. New commits and other layouts
+  go through Git. For a single
   regular-file edit with unchanged mode, apply checks the source blob and
   executable bit against the base before writing through the private index.
   Changes on both sides still go through the merge code.
-- **Sharing an NFS mount** is opt-in. Use `checkout mount @all /path/to/all`
-  in a separate location before opening lazy checkouts. An available local
-  NFS export lets new lazy checkouts link their usual path to the matching
-  folder in that mount. Removing one checkout leaves the others mounted.
-  A missing export or a different protocol uses a separate mount.
+- **Removing a checkout** checks the reviewed tree under the checkout
+  lock. A changed index, directory, file or deletion log invalidates the
+  review. Blood updates its generated remote sections under a lock and
+  uses Git for edited configurations. Removal detaches the view and
+  secures retained history before returning. Disposable trees are renamed
+  to unique `.removed-*` names for background deletion. A failed launch
+  falls back to synchronous cleanup. Disk space can lag command return.
+- **Sharing an NFS mount** is opt-in. Run
+  `CHECKOUTS_SHARED_MOUNT=1 checkout new . --lazy --name fix` to create
+  a local NFSv4 listing under `$CHECKOUTS_STATE/serve/shared` on demand.
+  The first opener takes a lock. Later lazy NFS checkouts reuse the
+  active listing, even without the variable. The usual checkout path
+  is a symlink to a generation-specific target so reusing a name cannot
+  resolve to its old NFS handle. All names are visible through the listing,
+  so use a separate state for agents that need isolation. Removing one
+  checkout leaves the others mounted. Use `checkout unmount DIR` after
+  use. An explicitly mounted `checkout mount @all DIR` works too.
 
 - **`checkout new . --name fix --files-only`** opens a local copy for a short
   repair. Blood uses its private Git store for diff and atomic apply. The
@@ -1014,7 +1071,7 @@ blood check
 blood test
 blood build -o checkout
 export CHECKOUT_BIN="$PWD/checkout"
-node --test --test-concurrency=1 compat.test.mjs search.test.mjs incremental.test.mjs plan.test.mjs windows.test.mjs winfsp.test.mjs fuse.test.mjs
+node --test --test-concurrency=1 compat.test.mjs search.test.mjs incremental.test.mjs apply-literal.test.mjs plan.test.mjs windows.test.mjs winfsp.test.mjs fuse.test.mjs
 (cd windows && GO111MODULE=off go test -v)
 ```
 

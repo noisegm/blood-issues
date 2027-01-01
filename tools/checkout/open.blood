@@ -109,6 +109,18 @@ pub struct Borrow {
 /// The exit code of a checkout that could be made but not mounted.
 priv const CANNOT_MOUNT: u8 = 3
 
+/// A standard, non-linked Git directory with a small regular index.
+/// Other configurations still ask Git to locate the stores and worktree.
+priv fn plain_index(source: str) -> Option<str> needs { Disk } {
+    let git = std.path.join(source, ".git")
+    if kind_of(git) != .Some(.Dir) || kind_of("$git/commondir").is_some() ||
+        kind_of("$git/HEAD") != .Some(.File) || kind_of("$git/objects") != .Some(.Dir) ||
+        kind_of("$git/refs") != .Some(.Dir) || plain_core(git).is_none() { return .None }
+    let .Ok(st) = try std.sys.Fs.lstat("$git/index") else { return .None }
+    if !(st.kind is .File) || st.len > 131072 { return .None }
+    index_key(git)
+}
+
 /// Opens `w` as a mount where that can be done, and as a copy where it cannot.
 pub fn Places.open_either(p: Places, w: Wish, copy: bool) -> Opened needs { Disk, std.sys.Stdio } fails { Refused, std.sys.IoError } {
     if w.lazy && copy { fail Refused { why: "--lazy and --copy are two ways to open; give one" } }
@@ -116,9 +128,9 @@ pub fn Places.open_either(p: Places, w: Wish, copy: bool) -> Opened needs { Disk
     let tracked = !copy && !w.lazy && (w.from.is_some() || kind_of(std.path.join(w.dir, ".git")) is .Some(_) || (kind_of(w.dir) is .Some(_) && ask(w.dir, ["rev-parse", "--git-dir"])?.is_some()))
     let lazy = w.lazy
     let asked = w.clone()
-    let no_ignored = false
-    asked.lazy = lazy || (tracked && !copy && !prefers_copy(w.dir, mut no_ignored)?)
-    asked.no_ignored = no_ignored
+    let inventory: Option<Inventory> = .None
+    asked.lazy = lazy || (tracked && !copy && !prefers_copy(w.dir, mut inventory)?)
+    asked.inventory = inventory
     // In a network-confined agent a local mount server cannot bind.
     // Detect that before preparing a mount and waiting for its timeout.
     if asked.lazy && !lazy && std.sys.Env.var("AGENT_INSIDE") == .Some("1") && p.status().is_none() {
@@ -208,20 +220,34 @@ pub fn make_above(to: str, path: str, mut made: Map<str, bool>) needs { Disk } f
     }
 }
 
+// Only for new private stores before their checkout record is published.
+// Each file is created once. Shared settings and updates still use write().
+priv fn initial_file(path: str, data: [u8]) needs { Disk } fails { Refused } {
+    try {
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, data)?
+    } catch { std.sys.IoError { kind, .. } => fail Refused { why: "cannot initialize $path: ${kind.message()}" } }
+}
+
 /// The settings both Git stores of a checkout need. Cloning keeps a file's
 /// size and time but not its number, so git must go by the first two or it
 /// would read everything again.
-pub fn prepare(store: str, objects: str, ignored: str) needs { Disk } fails { Refused } {
+priv fn store_config() -> str {
     let lines = "[core]\n\tbare = false\n\tcheckStat = minimal\n\ttrustctime = false\n\tfsmonitor = false\n\thooksPath = /dev/null\n[gc]\n\tauto = 0\n[merge]\n\trenames = false\n"
-    write(std.path.join(store, "config"), "[core]\n\trepositoryformatversion = 0\n$lines")?
+    "[core]\n\trepositoryformatversion = 0\n$lines"
+}
+
+pub fn prepare(store: str, objects: str, ignored: str) needs { Disk } fails { Refused } {
+    write(std.path.join(store, "config"), store_config())?
     folder(std.path.join(store, "info"))?
     write(std.path.join(store, "info/exclude"), ignored)?
     if !objects.is_empty() { write(std.path.join(store, "objects/info/alternates"), "$objects\n")? }
 }
 
 pub struct Wish {
-    /// Mode selection already checked for ignored paths in this folder.
-    pub no_ignored: bool = false
+    /// A complete tracked-only listing collected during mode selection.
+    pub inventory: Option<Inventory> = .None
     pub dir: str
     pub name: Option<str>
     /// Start from this revision; empty for the files as they are.
@@ -306,7 +332,49 @@ pub fn Places.open(p: Places, w: Wish) -> Opened needs { Disk } fails { Refused,
     }
     let dir = match from { .Some(o) => o.held.record.source.clone(), .None => w.dir.clone() }
     let source = try { std.sys.Fs.resolve(dir)? } catch { std.sys.IoError { kind, .. } => fail Refused { why: "cannot use $dir: ${kind.message()}" } }
-    let paths = ask(source, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-path", "objects", "--git-path", "index", "--git-path", "info/exclude", "--git-common-dir"])?
+    let locate: Vec<str> = ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-path", "objects", "--git-path", "index", "--git-path", "info/exclude", "--git-common-dir"]
+    let paths: Option<str> = .None
+    let head_tree = ""
+    let refs: Option<str> = .None
+    // On an ordinary repository Git can report HEAD's tree alongside
+    // the refs, while a second worker gathers the complete inventory.
+    let request = w.clone()
+    let scanned = false
+    if w.lazy && from.is_none() && w.rev.is_empty() && !w.files_only && w.commits_from.is_empty() &&
+        w.with.is_empty() && w.take.is_empty() && !source.contains("\n") && plain_index(source) is .Some(key) {
+        let pair = ask_pair(source, ref_query(true), inventory_args())?
+        if pair.0 is .Some(lines) && pair.1 is .Some(files) {
+            for line in std.text.lines(lines) {
+                let fields = std.text.split(line, " ")
+                if fields.len() != 4 || fields[1] != "HEAD" || fields[3].len() != 40 { continue }
+                let git = std.path.join(source, ".git")
+                paths = .Some("$source\n$git/objects\n$git/index\n$git/info/exclude\n$git")
+                refs = .Some(lines.clone())
+                head_tree = fields[3].clone()
+                request.inventory = inventory_from(files, key)
+                scanned = true
+                break
+            }
+        }
+    }
+    // A complete local inventory needs the source layout and current refs.
+    // Read both concurrently. Unborn HEADs still use ordinary discovery.
+    if paths.is_none() && (w.inventory.is_some() || w.lazy) && from.is_none() && w.rev.is_empty() && !w.files_only && w.commits_from.is_empty() {
+        let query = locate.clone()
+        query.push("--verify")
+        query.push("--quiet")
+        query.push("HEAD^{tree}")
+        let pair = ask_pair(source, query, ref_query())?
+        refs = pair.1.clone()
+        if pair.0 is .Some(reply) {
+            let lines = std.text.split(reply, "\n")
+            if lines.len() == 6 {
+                head_tree = lines[5].clone()
+                paths = .Some(std.text.join(lines[0..5].to_vec(), "\n"))
+            }
+        }
+    }
+    if paths.is_none() { paths = ask(source, locate)? }
     let dirs = std.text.split(paths ?? "", "\n")
     let top: Option<str> = if paths.is_some() { .Some(dirs[0].clone()) } else { .None }
     if top is .Some(root) && root != source { fail Refused { why: "$source is inside the repository $root; give that folder" } }
@@ -340,7 +408,7 @@ pub fn Places.open(p: Places, w: Wish) -> Opened needs { Disk } fails { Refused,
     try {
         // The snapshot's files are in its store, which this one starts as a copy of.
         if from is .Some(o) { clone(std.path.join(o.held.dir, "git"), p.store(name))? }
-        p.fill(record, w, dirs, from)?
+        p.fill(record, request, dirs, from, refs, head_tree, scanned)?
     } catch {
         Refused { why, exit } => {
             // Leave nothing half made behind.
@@ -456,7 +524,73 @@ priv fn Places.index_plan(p: Places, from: Repo, tree: str, rules: Vec<Rule>) ->
     plan
 }
 
-priv fn Places.fill(p: Places, r: Record, w: Wish, dirs: Vec<str>, origin: Option<Origin>) -> Opened needs { Disk } fails { Refused } {
+/// One bounded cache of source files whose copies matched the index.
+/// The key binds the timestamps to the exact ordered paths, modes and IDs.
+@derive(std.Json)
+priv struct VerifiedCopy {
+    key: str
+    stamps: Vec<i64>
+    tree: str = ""
+}
+
+priv fn Places.verified_tree(p: Places, repo: Repo, source: str, scan: Inventory, copying: i64, head_tree: str) -> Option<str> needs { Disk } fails { Refused } {
+    if index_key(repo.store) != .Some(scan.index.clone()) { return .None }
+    let key = hex(std.crypto.sha256(std.bytes.of_str("$source\0${scan.entries}"))[0..32])
+    let cache = std.path.join(p.state, ".verified-copy")
+    let prior: Vec<i64> = []
+    let tree = ""
+    let changed_bytes: u64 = 0
+    if (try read(cache)) is .Ok(saved) {
+        let parsed = try std.json.decode<VerifiedCopy>(saved)
+        if parsed is .Ok(old) && old.key == key {
+            prior = old.stamps.clone()
+            // Only a tree still reachable through the source can be reused.
+            // Staged trees can live solely in the previous private store.
+            if old.tree == head_tree { tree = old.tree.clone() }
+        }
+    }
+    let stamps: Vec<i64> = []
+    let remaining: u64 = 16_777_216
+    for row in items(scan.entries) {
+        // "H 100644 <40 hex> 0<TAB>path" from ls-files -t --stage -z.
+        if row.len() <= 52 || row[49..52] != " 0\t" ||
+            !(row.starts_with("H 100644 ") || row.starts_with("H 100755 ")) { return .None }
+        let path = row[52..row.len()].clone()
+        if path.ends_with(".gitattributes") { return .None }
+        // Check the source after the copy. A changed ctime, including
+        // chmod or a restored mtime, requires checking the copied bytes.
+        let .Ok(src) = try std.sys.Fs.lstat(std.path.join(source, path)) else { return .None }
+        if !(src.kind is .File) || src.changed.ns >= copying || src.len > remaining ||
+            (src.mode & 64 != 0) != row.starts_with("H 100755 ") { return .None }
+        let k = stamps.len()
+        if k >= prior.len() || prior[k] != src.changed.ns {
+            changed_bytes += src.len + 1
+            let at = std.path.join(repo.tree, path)
+            if repo.tree != source {
+                let .Ok(st) = try std.sys.Fs.lstat(at) else { return .None }
+                if !(st.kind is .File) || src.len != st.len || (src.mode & 64) != (st.mode & 64) { return .None }
+            }
+            if verified_blob(at, src.len, row[9..49].clone()).is_none() { return .None }
+        }
+        stamps.push(src.changed.ns)
+        remaining -= src.len
+    }
+    // Rechecking a few small files is cheaper than replacing the entire
+    // timestamp cache on each checkout. Always persist a newly verified tree.
+    let missing = tree.is_empty()
+    if missing { tree = std.text.trim(repo.git(["write-tree"])?) }
+    if missing || changed_bytes >= 16384 {
+        let _ = try write(cache, std.json.encode(VerifiedCopy { key, stamps, tree: tree.clone() }))
+    }
+    .Some(tree)
+}
+
+priv fn ref_query(tree: bool = false) -> Vec<str> {
+    let extra = if tree { "%(if:equals=HEAD)%(refname)%(then) %(tree)%(end)" } else { "" }
+    ["for-each-ref", "--include-root-refs", "--format=%(objectname) %(refname) %(symref)$extra", "--exclude=refs/remotes/ovnfs", "HEAD", "refs/heads", "refs/remotes", "refs/tags"]
+}
+
+priv fn Places.fill(p: Places, r: Record, w: Wish, dirs: Vec<str>, origin: Option<Origin>, prefetched: Option<str>, head_tree: str, scanned: bool) -> Opened needs { Disk } fails { Refused } {
     let record = r.clone()
     // A lazy checkout is mounted at its path; what it is given goes in the
     // private folder under the mount.
@@ -493,7 +627,8 @@ priv fn Places.fill(p: Places, r: Record, w: Wish, dirs: Vec<str>, origin: Optio
         // A commit made in a checkout is fetched below, once there is a store.
         // Read HEAD, its branch and the packed refs in one Git invocation.
         if !w.files_only && origin is .None && w.rev.is_empty() && w.commits_from.is_empty() {
-            if ask(record.source, ["for-each-ref", "--include-root-refs", "--format=%(objectname) %(refname) %(symref)", "--exclude=refs/remotes/ovnfs", "HEAD", "refs/heads", "refs/remotes", "refs/tags"])? is .Some(lines) {
+            let listing = if prefetched.is_some() { prefetched.clone() } else { ask(record.source, ref_query())? }
+            if listing is .Some(lines) {
                 for line in std.text.lines(lines) {
                     let parts = std.text.split(line, " ")
                     if parts.len() < 2 { continue }
@@ -514,22 +649,31 @@ priv fn Places.fill(p: Places, r: Record, w: Wish, dirs: Vec<str>, origin: Optio
     for v in VENVS { ignored.push("$v/\n") }
     ignored.push(secret_patterns())
     // What depends on what the folder holds. It ranks below every written rule.
-    let known: Map<str, bool> = Map.new()
+    let known: Map<str, Option<std.sys.FileKind>> = Map.new()
     // A tracked-only workspace needs no ignored-file discovery. Ask
     // without excludes so even ignored directories trigger normal handling.
-    let indexed = w.lazy && tracked && !index.is_empty() && w.rev.is_empty() && origin is .None &&
-        w.with.is_empty() && w.take.is_empty() &&
-        p.tracked_only(record.source)?
+    let indexed = false
+    let inventory = w.inventory.clone()
+    if w.lazy && tracked && !index.is_empty() && w.rev.is_empty() && origin is .None &&
+        w.with.is_empty() && w.take.is_empty() {
+        let stat = try std.sys.Fs.lstat(index)
+        if index == std.path.join(record.source, ".git/index") && stat is .Ok(st) && st.kind is .File && st.len <= 131072 {
+            if !scanned && inventory.is_none() { inventory = tracked_inventory(record.source)? }
+            indexed = inventory is .Some(scan) && !scan.entries.is_empty()
+        } else { indexed = p.tracked_only(record.source)? }
+    }
     let reuse_listing = false
+    let small = false
     let skip_ignored = false
     if !indexed && tracked && w.rev.is_empty() && origin is .None {
-        let seen = found_rules(record.source, mut known)?
+        let seen = found_rules(record.source, if w.lazy { .None } else { w.inventory.clone() }, mut known)?
         // With no untracked files, the rule scan already enumerated the
         // complete copy. A lazy add or private exclusions can change the list.
         reuse_listing = !w.lazy && seen.2 && !index.is_empty()
+        small = reuse_listing && seen.3 <= 16_777_216
         // When every visible file is tracked, additional private excludes
         // cannot turn any untracked path into an ignored one.
-        skip_ignored = reuse_listing && w.no_ignored && w.base.is_empty() && w.from.is_none()
+        skip_ignored = reuse_listing && w.inventory.is_some() && w.base.is_empty() && w.from.is_none()
         let rules = seen.0.clone()
         for r in record.rules { rules.push(r.clone()) }
         record.rules = rules
@@ -541,7 +685,31 @@ priv fn Places.fill(p: Places, r: Record, w: Wish, dirs: Vec<str>, origin: Optio
         // the checkout. The private store is addressed explicitly by Blood.
         write(theirs, "gitdir: /dev/null\n")?
     } else { stores.push(theirs.clone()) }
+    // A small index can be read once and written to two independent
+    // stores. Avoid recursively cloning the metadata of a whole Git dir.
+    let fresh = indexed && inventory.is_some() && listed && !w.files_only && w.commits_from.is_empty()
+    let bytes: Vec<u8> = if fresh {
+        try { std.sys.Fs.read(index)? } catch { std.sys.IoError { kind, .. } => fail Refused { why: "cannot read $index: ${kind.message()}" } }
+    } else { [] }
     for store in stores {
+        if fresh {
+            for sub in ["objects/info", "refs/heads", "refs/tags", "info"] { folder(std.path.join(store, sub))? }
+            initial_file("$store/config", store_config())?
+            initial_file("$store/info/exclude", ignored)?
+            initial_file("$store/objects/info/alternates", "$objects\n")?
+            initial_file("$store/index", bytes)?
+            if store == theirs { carry_config(record.source, "$store/config", common)? }
+            else { initial_file("$store/HEAD", "ref: refs/heads/main\n")? }
+            continue
+        }
+        // Both repositories start with the same private configuration,
+        // exclusions, alternates and index. Clone that clean starting point
+        // before adding checkout-specific settings or writing either tree.
+        if store == theirs && inventory.is_some() && listed && !std.os.linux() {
+            clone(ours.store, theirs)?
+            carry_config(record.source, std.path.join(store, "config"), common)?
+            continue
+        }
         if w.files_only || (listed && origin is .None) {
             // Both stores get explicit config and refs. No templates or hooks.
             folder(std.path.join(store, "objects/info"))?
@@ -580,12 +748,20 @@ priv fn Places.fill(p: Places, r: Record, w: Wish, dirs: Vec<str>, origin: Optio
         if !head.is_empty() { write(std.path.join(theirs, "objects/info/alternates"), "$objects\n${ours.store}/objects\n")? }
     }
     let kept: Vec<str> = []
+    let untracked_sidecars = false
     let prepared: str = ""
+    let copying: i64 = 0
     if indexed {
-        // Refresh the private index only. Read mode, size and path from
-        // that snapshot together. No second walk, even with unstaged edits.
-        from.git(["add", "-u"])?
-        prepared = std.text.trim(ours.git(["write-tree"])?)
+        // The mounted lower layer has no destination files yet. Verify
+        // the source against the private index before reusing a known tree.
+        if inventory is .Some(scan) {
+            prepared = p.verified_tree(from, record.source, scan, now_ns(), head_tree)? ?? ""
+            untracked_sidecars = !prepared.is_empty() && !scan.entries.contains("\t._") && !scan.entries.contains("/._")
+        }
+        if prepared.is_empty() {
+            from.git(["-c", "core.checkStat=default", "-c", "core.trustctime=true", "add", "-u"])?
+            prepared = std.text.trim(ours.git(["write-tree"])?)
+        }
         let plan = p.index_plan(from, prepared, record.rules)?
         unread = plan.files
         kept = plan.kept.clone()
@@ -610,8 +786,9 @@ priv fn Places.fill(p: Places, r: Record, w: Wish, dirs: Vec<str>, origin: Optio
             items(from.git(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate"])?)
         }
         for path in listing {
-            let kind = kind_of(std.path.join(record.source, path)) ?? continue
-            let class = if known.contains(path) { tracked_class(record.rules, path, kind is .Dir) } else { class_of(record.rules, path, kind is .Dir) }
+            let info = if reuse_listing { known.get(path) ?? .None } else { kind_of(std.path.join(record.source, path)) }
+            let kind = info ?? continue
+            let class = if reuse_listing && record.rules.is_empty() { "source" } else if known.contains(path) { tracked_class(record.rules, path, kind is .Dir) } else { class_of(record.rules, path, kind is .Dir) }
             if class == "hidden" {
                 if whole { drop_tree(std.path.join(record.path, path))? }
                 if w.lazy { ours.git(["update-index", "--force-remove", "--", path.clone()])? }
@@ -636,7 +813,9 @@ priv fn Places.fill(p: Places, r: Record, w: Wish, dirs: Vec<str>, origin: Optio
             wanted.push(path.clone())
         }
         if !whole { files = wanted.len() }
-        clone_with(w.how, [ (std.path.join(record.source, path), std.path.join(record.path, path)) for path in wanted ])?
+        copying = now_ns()
+        let backend = if w.how == "auto" && !small { "" } else { w.how.clone() }
+        clone_with(backend, [ (std.path.join(record.source, path), std.path.join(record.path, path)) for path in wanted ])?
         // A snapshot holds secrets and environments too. Out goes all that is
         // ignored, in a folder without Git as well; `bring` returns what may come.
         if whole && !skip_ignored {
@@ -684,11 +863,20 @@ priv fn Places.fill(p: Places, r: Record, w: Wish, dirs: Vec<str>, origin: Optio
         // On the branch that was asked for, or that the folder is on; a commit,
         // a tag, HEAD and a snapshot are stood on alone.
         let on: str = if listed { current.clone() } else if origin is .None { branch_at(record.source, w.rev, head)? } else { "" }
-        write(std.path.join(theirs, "HEAD"), if on.is_empty() { "$head\n" } else { "ref: $on\n" })?
+        let pointer = if on.is_empty() { "$head\n" } else { "ref: $on\n" }
+        if fresh { initial_file("$theirs/HEAD", pointer)? }
+        else { write(std.path.join(theirs, "HEAD"), pointer)? }
         if !listed { refs = ask(record.source, ["for-each-ref", "--format=%(objectname) %(refname)", "--exclude=refs/remotes/ovnfs", "refs/heads", "refs/remotes", "refs/tags"])? ?? ""; refs.push("\n") }
-        write(std.path.join(theirs, "packed-refs"), refs)?
+        if fresh { initial_file("$theirs/packed-refs", refs)? }
+        else { write(std.path.join(theirs, "packed-refs"), refs)? }
     }
     record.start = head.clone()
+    let checked = now_ns()
+    let complete = reuse_listing && !whole && wanted.len() == known.len() && !wanted.is_empty() &&
+        caches == 0 && w.take.is_empty() && w.with.is_empty() && inside.is_empty()
+    if complete && small && w.inventory is .Some(scan) {
+        prepared = p.verified_tree(ours, record.source, scan, copying, head_tree)? ?? ""
+    }
     record.base = if !prepared.is_empty() { prepared.clone() } else if w.lazy { std.text.trim(ours.git(["write-tree"])?) } else { ours.snapshot()? }
     if w.lazy {
         record.below = record.base.clone()
@@ -702,6 +890,13 @@ priv fn Places.fill(p: Places, r: Record, w: Wish, dirs: Vec<str>, origin: Optio
     record.origin = match origin { .Some(o) => o.held.record.origin.clone(), .None => record.base.clone() }
     record.borrowed = brought.borrowed.clone()
     record.nested = if origin is .Some(o) { o.held.record.nested.clone() } else { inside.clone() }
+    if complete {
+        ours.seed_review(record.base, wanted, checked)
+    } else if indexed && p.track_mount(record) {
+        // The lower tree and any materialized ignore files are already
+        // indexed. An untouched first review needs no staging or tree write.
+        ours.seed_review(record.base, kept, checked, record.below, untracked_sidecars)
+    }
     if !w.files_only { record.jj = p.add_jj(record, if w.lazy { p.upper(record.name) } else { record.path.clone() }) }
     p.save(record)?
     if record.lazy {

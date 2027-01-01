@@ -19,12 +19,8 @@ pub fn Places.note_start(p: Places) needs { Disk } fails { Refused, std.sys.IoEr
 /// Starts the server again if it died under something that is still mounted.
 pub fn Places.revive(p: Places) needs { Disk } fails { Refused, std.sys.IoError } {
     if kind_of(p.stopped()) is .Some(_) { return }
-    for m in p.mounts()? {
-        if is_mounted(m.dir)? {
-            let _ = p.start()?
-            return
-        }
-    }
+    // mounts() already intersects the saved entries with the live table.
+    if !p.mounts()?.is_empty() { let _ = p.start()? }
 }
 
 /// How long the guardian waits between two restarts, in nanoseconds.

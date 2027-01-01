@@ -4,5 +4,8 @@ Package {
     version: "0.1.0"
     toolchain: "0.0.30"
     entry: "checkout.main"
-    ffi: Ffi { symbols: ["clonefile", "lchmod", "lutimes", "rmdir", "mkfifo", "mknod", "kill", "getuid", "getgid", "getpid", "dup", "calloc", "free", "recvmsg", "memcpy", "send"] }
+    ffi: Ffi {
+        common: Link { c_sources: ["mount_table.c"] }
+        symbols: ["checkout_mounted", "checkout_unmount", "clonefile", "lchmod", "lutimes", "rmdir", "mkfifo", "mknod", "kill", "getuid", "getgid", "getpid", "dup", "calloc", "free", "recvmsg", "memcpy", "send"]
+    }
 }

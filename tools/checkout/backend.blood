@@ -65,27 +65,21 @@ pub fn zfs_release(path: str) needs { Disk } fails { Refused } {
 /// two ends of a pair have the same name. `rcopy` shares no storage; the others
 /// share it where the disk can.
 pub fn clone_with(how: str, pairs: Vec<(str, str)>) needs { Disk } fails { Refused } {
-    // On a small project, copying many short files in a single process
-    // costs less than one clonefile per path. Bound the bytes copied, and
-    // retain APFS clones for large files or sparse directory layouts.
+    // Dense directories of small files are cheaper to read after a
+    // plain batched copy. Keep clones for large or sparse layouts.
     let batch = how == "auto" && !std.os.linux()
-    let plain = how == "rcopy" || batch
-    let bytes: u64 = 0
-    if how.is_empty() || !std.os.linux() && !plain { clone_all(pairs)?; return }
+    let plain = how == "rcopy"
+    if how.is_empty() || !std.os.linux() && !plain && !batch { clone_all(pairs)?; return }
     let folders: Vec<str> = []
     let held: Vec<Vec<str>> = []
     let at: Map<str, u64> = Map.new()
     for p in pairs {
-        if batch {
-            let st = try std.sys.Fs.lstat(p.0)
-            if st is .Ok(info) { bytes += info.len } else { clone_all(pairs)?; return }
-        }
         let folder = std.path.parent(p.1) ?? "."
         if !at.contains(folder) { at.insert(folder.clone(), folders.len()); folders.push(folder.clone()); held.push([]) }
         let k = at.get(folder) ?? 0
         held[k].push(p.0.clone())
     }
-    if batch && (bytes > 16_777_216 || pairs.len() < 8 * folders.len()) { clone_all(pairs)?; return }
+    if batch && pairs.len() < 8 * folders.len() { clone_all(pairs)?; return }
     for n in 0..folders.len() {
         let folder = folders[n].clone()
         let files = held[n].clone()

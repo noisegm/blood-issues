@@ -28,13 +28,48 @@ pub fn Places.snapshot(p: Places, r: Record) -> str needs { Disk } fails { Refus
     let index = std.path.join(store, "lazy-${Mac.getpid()}.index")
     defer { let _ = try std.sys.Fs.remove(index) }
     let repo = Repo { store: store.clone(), tree: p.upper(r.name), index: index.clone() }
-    repo.git(["read-tree", r.below.clone()])?
-    let gone = gone_paths(p.gone_file(r.name))?
-    if !gone.is_empty() { repo.feed(["rm", "--cached", "-r", "-f", "-q", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"], gone)? }
-    // What is not in the private folder is still as it was.
-    repo.git(["add", "--ignore-removal", "."])?
+    repo.stage_upper(r.below, gone_paths(p.gone_file(r.name))?, true)?
     // A linked checkout has not fetched what nobody read.
     std.text.trim(repo.git(["write-tree", "--missing-ok"])?)
+}
+
+/// Only diff and apply hold the checkout lock throughout review and use
+/// of the index. Unlocked readers keep their own process-local indexes.
+pub fn Places.track_mount(p: Places, r: Record) -> bool needs { Disk } {
+    r.lazy && r.nested.is_empty() && r.borrowed.is_empty() && kind_of(p.listing_file(r.name)).is_none()
+}
+
+/// Restage the writable layer only. Lower files missing from this directory
+/// are unchanged unless explicitly recorded by the mount in the gone log.
+pub fn Repo.stage_upper(repo: Repo, below: str, gone: Vec<str>, reset: bool) needs { Disk } fails { Refused } {
+    if reset { repo.git(["read-tree", below.clone()])? }
+    if !gone.is_empty() { repo.feed(["rm", "--cached", "-r", "-f", "-q", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"], gone)? }
+    let _ = repo.git(["-c", "core.checkStat=default", "-c", "core.trustctime=true", "add", "--ignore-removal", "."])?
+}
+
+/// Only paths copied up by the mount can change in place. Watch directories
+/// too, since a save by rename or a new file can introduce an unknown path.
+pub fn Repo.upper_watch(repo: Repo) -> Vec<str> needs { Disk } {
+    let dirs: Vec<str> = [""]
+    let watch: Vec<str> = ["/"]
+    let i: u64 = 0
+    while i < dirs.len() {
+        let dir = dirs[i].clone()
+        i += 1
+        let .Ok(entries) = try std.sys.Fs.list(join(repo.tree, dir)) else { return [] }
+        for e in entries {
+            if e.name == ".git" {
+                if dir.is_empty() { continue }
+                return []
+            }
+            let path = join(dir, e.name)
+            if e.kind is .Dir {
+                dirs.push(path.clone())
+                watch.push("$path/")
+            } else { watch.push(path.clone()) }
+        }
+    }
+    watch
 }
 
 /// Mounts a lazy checkout where it belongs, if it is not there and served now.
@@ -43,17 +78,22 @@ pub fn Places.attach_lazy(p: Places, r: Record) needs { Disk } fails { Refused }
         if kind_of(r.path) is .Some(.Symlink) {
             let target = std.sys.Fs.read_link(r.path)?
             for m in p.kept_mounts()? {
-                if m.what != ALL || std.path.join(m.dir, r.name) != target { continue }
-                if !is_mounted(m.dir)? { let _ = p.start()? }
+                if m.what != ALL || (join(m.dir, r.name) != target && join(m.dir, r.listing_key()) != target) { continue }
+                if is_mounted(m.dir)? { return }
+                let _ = p.start()?
                 if is_mounted(m.dir)? { return }
             }
             // The operator detached the shared mount. Resume with a private one.
             std.sys.Fs.remove(r.path)?
         }
         // A server that starts now mounts it itself.
-        if !is_mounted(r.path)? { let _ = p.start()? }
-        // The mount table first: a mount whose server is gone answers nothing.
-        if is_mounted(r.path)? {
+        let attached = is_mounted(r.path)?
+        if !attached {
+            let _ = p.start()?
+            attached = is_mounted(r.path)?
+        }
+        // Only recheck after a start that could have restored a mount.
+        if attached {
             if p.status() is .Some(s) && s.exports.contains(r.name) { return }
             // Its server is gone, and a new one cannot take the old mount over.
             p.unmount(r.path)?
@@ -68,8 +108,9 @@ pub fn Places.attach_lazy(p: Places, r: Record) needs { Disk } fails { Refused }
 
 /// Unmounts a lazy checkout and makes the server forget it.
 pub fn Places.detach_lazy(p: Places, r: Record) needs { Disk } fails { Refused, std.sys.IoError } {
-    if kind_of(r.path) is .Some(.Symlink) { std.sys.Fs.remove(r.path)? }
-    else if is_mounted(r.path)? { p.unmount(r.path)? }
-    p.forget_mount(r.path)?
+    if kind_of(r.path) is .Some(.Symlink) {
+        std.sys.Fs.remove(r.path)?
+        // Only the common listing is registered as a mount.
+    } else { p.unmount(r.path, true)? }
     let _ = p.control("drop ${r.name}")
 }

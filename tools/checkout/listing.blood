@@ -39,16 +39,32 @@ pub fn Share.take_up_listings(mut s: Share) needs { Disk } fails { std.sys.IoErr
     }
 }
 
-/// The export of the checkout `name` below a listing that was walked to.
-pub fn Share.listed_child(mut s: Share, p: Places, listing: str, name: str, conn: u64) -> Option<u32> needs { Disk, std.sys.Stdio } {
+/// NFS clients can keep a positive name lookup after a checkout is
+/// removed. A symlink to a new generation must never hit that old handle.
+/// READDIR continues to publish just the ordinary checkout names.
+pub fn Record.listing_key(r: Record) -> str { ".${r.id}-${r.name}" }
+
+pub fn listing_name(key: str) -> str {
+    if !key.starts_with(".") { return key.clone() }
+    let dash = key.find("-") ?? return ""
+    key[dash+1..key.len()].clone()
+}
+
+/// Canonical and generation-specific lookups share one export and handle.
+pub fn Share.listed_child(mut s: Share, p: Places, listing: str, key: str, conn: u64) -> Option<u32> needs { Disk, std.sys.Stdio } {
+    let name = listing_name(key)
     if !s.v4.walked.contains(listing) || !is_name(name) { return .None }
     let path = "$listing/$name"
     if s.v4.walked.get_view(path) is .Some(held) {
         let id = (held % 4294967296).to_u32()
-        if s.exports.get_view(id) is .Some(x) && x.name == name { return .Some(id) }
+        if s.exports.get_view(id) is .Some(x) && x.name == name {
+            if key != name && key != ".${x.generation}-$name" { return .None }
+            return .Some(id)
+        }
     }
     try {
         let x = p.export(name)?
+        if key != name && key != ".${x.generation}-$name" { return .None }
         x.apart = s.v4.walked.contains("far:$listing")
         let said = x.said()
         let id = s.keep_export(move x, said)?

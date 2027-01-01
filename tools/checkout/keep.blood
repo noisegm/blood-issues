@@ -8,12 +8,12 @@ pub struct Held { pub dir: str, pub open: bool, pub record: Record }
 priv const KEPT: str = ".kept-"
 
 /// Every record there is, the open checkouts first.
-pub fn Places.records(p: Places) -> Vec<Held> needs { Disk } fails { Refused, std.sys.IoError } {
+pub fn Places.records(p: Places, active_only: bool = false) -> Vec<Held> needs { Disk } fails { Refused, std.sys.IoError } {
     let open: Vec<Held> = []
     let gone: Vec<Held> = []
     for e in std.sys.Fs.list(p.state)? {
         let is_kept = e.name.starts_with(KEPT)
-        if !is_kept && !is_name(e.name) { continue }
+        if (is_kept && active_only) || (!is_kept && !is_name(e.name)) { continue }
         let dir = std.path.join(p.state, e.name)
         let file = std.path.join(dir, "record.json")
         if kind_of(file) is .None { continue }
@@ -51,29 +51,79 @@ pub fn Places.next_snap(p: Places) -> u64 needs { Disk } fails { Refused, std.sy
     last + 1
 }
 
+/// A retained checkout owns a complete base pack and its own additions.
+/// The hint may disappear when its last snapshot is dropped.
+priv fn Places.link_base(p: Places, tree: str, dir: str) -> Option<str> needs { Disk } {
+    let .Ok(text) = try read(join(p.state, ".snapshot-pack")) else { return .None }
+    let parts = std.text.split(text, "\n")
+    if parts.len() != 3 || parts[0] != tree || !parts[1].starts_with(KEPT) ||
+        !plain(parts[1]) || !plain(parts[2]) || parts[2].len() != 40 { return .None }
+    let name = "pack-${parts[2]}"
+    let previous = "${p.state}/${parts[1]}/git/objects/pack/$name"
+    for ext in ["idx", "pack"] {
+        let src = std.path.OsPath.from_str("$previous.$ext")
+        let dst = std.path.OsPath.from_str("$dir/$name.$ext")
+        if (try std.sys.Fs.link_os(src, dst)) is .Err(_) { return .None }
+    }
+    .Some(parts[2].clone())
+}
+
+priv fn pack_trees(store: str, roots: Vec<str>) -> str needs { Disk } fails { Refused } {
+    let wanted = join(store, "input")
+    write(wanted, "${std.text.join(roots, "\n")}\n")?
+    let done = call(["--git-dir=$store", "pack-objects", "-q", "--revs", join(store, "objects/pack/pack")], "", wanted, false)?
+    if done.0 != 0 { fail Refused { why: "cannot keep snapshots in $store: ${std.text.trim(done.2)}" } }
+    std.text.trim(done.1)
+}
+
+priv fn Places.archive(p: Places, r: Record) -> str needs { Disk } fails { Refused } {
+    let repo = p.repo(r)
+    let roots = [s.tree.clone() for s in r.snaps]
+    if p.track_mount(r) && r.below.len() == 40 {
+        let dir = join(repo.store, "objects/pack")
+        folder(dir)?
+        let pack = p.link_base(r.below, dir) ?? ""
+        if pack.is_empty() && (try pack_trees(repo.store, [r.below.clone()])) is .Ok(id) { pack = id.clone() }
+        if !pack.is_empty() {
+            // Nested subtrees and borrowed blobs may be absent locally.
+            // Let Git walk only the difference for those snapshots.
+            let missing = [tree.clone() for tree in roots if !repo.has_delta(r.below, tree)]
+            if !missing.is_empty() {
+                missing.push("^${r.below}")
+                let _ = pack_trees(repo.store, missing)?
+            }
+            return pack
+        }
+    }
+    let _ = pack_trees(repo.store, roots)?
+    ""
+}
+
 /// Deletes a checkout. Its snapshots stay, with the store that holds them. The
 /// record goes last, so that a stopped removal can be repeated.
 pub fn Places.retire(p: Places, r: Record) needs { Disk } fails { Refused, std.sys.IoError } {
     let own = std.path.join(p.state, r.name)
     p.unlink_git(r)?
     p.forget_jj(r)
-    if r.lazy { p.detach_lazy(r)? }
+    if r.lazy {
+        p.detach_lazy(r)?
+        // An empty mount point needs no deferred recursive deletion.
+        if kind_of(r.path) is .Some(.Dir) { let _ = try remove_dir(r.path) }
+    }
     if r.snaps.is_empty() {
         discard(p.work, r.path)?
-        std.sys.Fs.remove_tree(own)?
+        retire_tree(p.state, own)?
         p.note("rm", r.name)?
         return
     }
-    // What the snapshots hold is borrowed from the source repository, which may
-    // throw it away later, so they get their own copy.
-    let store = p.store(r.name)
-    let wanted = std.path.join(store, "input")
-    write(wanted, "${std.text.join([s.tree.clone() for s in r.snaps], "\n")}\n")?
-    let done = call(["--git-dir=$store", "pack-objects", "-q", "--revs", std.path.join(store, "objects/pack/kept")], "", wanted, false)?
-    if done.0 != 0 { fail Refused { why: "cannot keep the snapshots of ${r.name}: ${std.text.trim(done.2)}" } }
+    let kept = "$KEPT${std.sys.Clock.wall().ns}"
+    let pack = p.archive(r)?
     discard(p.work, r.path)?
-    if r.lazy { std.sys.Fs.remove_tree(p.upper(r.name))? }
-    std.sys.Fs.rename(own, std.path.join(p.state, "$KEPT${std.sys.Clock.wall().ns}"))?
+    if r.lazy { retire_tree(p.state, p.upper(r.name))? }
+    std.sys.Fs.rename(own, std.path.join(p.state, kept))?
+    // Remember a location, never an ownership dependency. Dropping
+    // any retained record leaves every other hard link intact.
+    if !pack.is_empty() { let _ = try write(join(p.state, ".snapshot-pack"), "${r.below}\n$kept\n$pack") }
     p.note("rm", r.name)?
 }
 

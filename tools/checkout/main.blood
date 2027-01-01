@@ -585,9 +585,7 @@ priv fn Places.say_purge(p: Places, name: str, applied: str = "", checked: Optio
 /// The checkout whose folder `dir` is in.
 priv fn Places.holding(p: Places, dir: str) -> Record needs { Disk } fails { Refused, std.sys.IoError } {
     let here = std.sys.Fs.resolve(dir)?
-    for h in p.records()? {
-        if h.open && (here == h.record.path || here.starts_with("${h.record.path}/")) { return h.record.clone() }
-    }
+    if p.checkout_at(here)? is .Some(name) && is_name(name) { return p.record(name)? }
     fail Refused { why: "the current directory is not inside a checkout; name one", exit: 1 }
 }
 

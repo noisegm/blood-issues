@@ -33,6 +33,7 @@ pub struct Export {
     pub upper: str
     /// Optional local source for reads verified against the frozen blob id.
     pub source: str = ""
+    pub generation: str = ""
     /// The Git store the blobs are in.
     pub store: str
     pub tree: Map<str, Node>

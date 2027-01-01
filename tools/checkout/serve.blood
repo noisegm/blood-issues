@@ -184,7 +184,10 @@ priv fn Share.command(mut s: Share, mut devices: Map<i32, Fused>, line: str, por
     // Commands that read a checkout's folder ask for what is held first, and
     // nothing stays held past a change to the server. Asking how it is changes
     // nothing.
-    if words[0] != "status" { s.cache.held.flush_all() }
+    if words[0] != "status" {
+        s.cache.held.flush_all()
+        s.cache.touched = Map.new()
+    }
     if words[0] == "flush" { return ("ok", true) }
     if words[0] == "stop" {
         // Told to stop for good: nothing is to be taken up again.

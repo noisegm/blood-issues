@@ -1,0 +1,176 @@
+namespace checkout
+
+/// One record per touched file between barriers. No bytes or block
+/// writes are logged. A structural change has no known lower blob.
+@derive(std.Json)
+pub struct Touch {
+    pub generation: str
+    pub offset: u64
+    pub path: str
+    pub oid: str
+    pub size: u64
+    pub mode: u32
+}
+
+pub fn Export.journal(x: Export, path: str, oid: str = "", size: u64 = 0, mode: u32 = 0) needs { Disk } {
+    if x.gone_file.is_empty() || x.linked || path == ".git" || path.starts_with(".git/") { return }
+    let file = join(x.store, "touches")
+    let offset = match try std.sys.Fs.lstat(file) { .Ok(st) => st.len, .Err(_) => 0 }
+    if offset >= 65536 { return }
+    let row = Touch { generation: x.generation.clone(), offset, path: path.clone(), oid: oid.clone(), size, mode }
+    let _ = try add_path(file, std.json.encode(row))
+}
+
+/// A review's cursor is a byte boundary in this checkout's append log.
+/// Reject gaps and incomplete records. The log is a hint, so a failed
+/// write or a lost history falls back to normal discovery.
+pub fn Repo.touches(repo: Repo, generation: str, previous: Vec<str>, checked: i64, start: u64, mut watch: Vec<str>, mut cursor: u64) -> Option<Vec<Touch>> needs { Disk } {
+    let file = join(repo.store, "touches")
+    let .Ok(fd) = try std.sys.Fs.open(file, .ReadNonBlockNoFollow) else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(end) = try std.sys.Fs.size(fd) else { return .None }
+    if end <= start || end >= 65536 { return .None }
+    let data = std.bytes.Bytes.new()
+    let .Ok(n) = try std.sys.Fs.read_at(fd, start, end-start, mut data) else { return .None }
+    if n != end-start { return .None }
+    let text = std.text.from_utf8_slice(data.view_of()) ?? return .None
+    if !text.ends_with("\0") { return .None }
+    let expected: Map<str, bool> = Map.new()
+    let paths = previous.clone()
+    for path in previous {
+        if path == "/" { continue }
+        if path.ends_with("/") { expected.insert(path[0..path.len()-1].clone(), true) }
+        else { expected.insert(path.clone(), false) }
+    }
+    let edits: Vec<Touch> = []
+    let touched: Map<str, bool> = Map.new()
+    let offset = start
+    for line in items(text) {
+        let .Ok(t) = try std.json.decode<Touch>(line) else { return .None }
+        if t.generation != generation || t.offset != offset { return .None }
+        offset += line.len() + 1
+        let name = std.path.file_name(t.path) ?? return .None
+        if name == ".gitignore" || name == ".gitattributes" { return .None }
+        let dir = ""
+        for part in std.text.split(t.path, "/") {
+            if !plain(part) || part == ".git" { return .None }
+            dir = join(dir, part)
+            let folder = dir != t.path
+            if expected.get_view(dir) is .Some(was) {
+                if was != folder { return .None }
+            } else {
+                expected.insert(dir.clone(), folder)
+                paths.push(if folder { "$dir/" } else { dir.clone() })
+            }
+        }
+        if name.starts_with("._") && t.oid.is_empty() { continue }
+        if t.oid.len() != 40 { return .None }
+        if !touched.contains(t.path) { edits.push(t.clone()); touched.insert(t.path.clone(), true) }
+    }
+    if edits.is_empty() || offset != end { return .None }
+    // Validate known names by stat. Only list new or changed directories
+    // to catch unreported siblings without recursively walking the upper.
+    let i: u64 = 0
+    for path in paths {
+        let dir = path.ends_with("/")
+        let rel = if dir { path[0..path.len()-1].clone() } else { path.clone() }
+        let full = join(repo.tree, rel)
+        let .Ok(st) = try std.sys.Fs.lstat(full) else { return .None }
+        let dirty = start == 0 || i >= previous.len() || st.changed.ns >= checked
+        i += 1
+        if dir {
+            if !(st.kind is .Dir) { return .None }
+            if !dirty { continue }
+            let .Ok(entries) = try std.sys.Fs.list(full) else { return .None }
+            for entry in entries {
+                if rel.is_empty() && entry.name == ".git" { continue }
+                if !expected.contains(join(rel, entry.name)) { return .None }
+            }
+        } else {
+            if !(st.kind is .File) { return .None }
+            if dirty && !touched.contains(path) && !(std.path.file_name(path) ?? "").starts_with("._") { return .None }
+        }
+    }
+    watch = paths
+    cursor = end
+    .Some(edits)
+}
+
+priv fn range_one(count: u64) -> str { if count == 1 { "1" } else { "1,$count" } }
+
+/// A single unambiguous replacement with all context visible. Leave
+/// alignment, function headings, binary data and missing LFs to Git.
+priv fn simple_patch(path: str, old: str, new: str) -> Option<str> {
+    for text in [old.clone(), new.clone()] {
+        if !text.ends_with("\n") || text.contains("\0") || text.contains("\r") || text.contains("\u{FFFD}") { return .None }
+    }
+    let a = std.text.lines(old)
+    let b = std.text.lines(new)
+    let n = std.num.min(a.len(), b.len())
+    let head: u64 = 0
+    let tail: u64 = 0
+    while head < n && a[head] == b[head] { head += 1 }
+    while head + tail < n && a[a.len()-tail-1] == b[b.len()-tail-1] { tail += 1 }
+    if head > 3 || tail > 3 || head + tail >= n { return .None }
+    let removed: Map<str, bool> = Map.new()
+    let out = "--- a/$path\n+++ b/$path\n@@ -${range_one(a.len())} +${range_one(b.len())} @@\n"
+    for i in 0..head { out.push(" ${a[i]}\n") }
+    for i in head..a.len()-tail {
+        removed.insert(a[i].clone(), true)
+        out.push("-${a[i]}\n")
+    }
+    for i in head..b.len()-tail {
+        if removed.contains(b[i]) { return .None }
+        out.push("+${b[i]}\n")
+    }
+    for i in a.len()-tail..a.len() { out.push(" ${a[i]}\n") }
+    .Some(out)
+}
+
+pub fn Repo.plain_config(repo: Repo) -> bool needs { Disk } {
+    // A user attributes file or a custom diff setting can change Git's
+    // rendering even without a tracked .gitattributes.
+    let home = std.sys.Env.var("HOME") ?? ""
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? join(home, ".config")
+    for pair in std.sys.Env.vars() {
+        if !pair.0.starts_with("GIT_CONFIG_KEY_") { continue }
+        let key = std.text.ascii_lower_str(pair.1)
+        if key.starts_with("diff.") || key.starts_with("include") || key == "core.attributesfile" || key == "core.autocrlf" { return false }
+    }
+    if std.sys.Env.var("GIT_CONFIG_PARAMETERS").is_some() ||
+        std.sys.Env.var("GIT_DIFF_OPTS").is_some() { return false }
+    for path in [join(repo.store, "info/attributes"), join(config, "git/attributes"), "/etc/gitattributes"] {
+        if kind_of(path).is_some() { return false }
+    }
+    for path in [std.sys.Env.var("GIT_CONFIG_GLOBAL") ?? join(home, ".gitconfig"), join(config, "git/config"), "/etc/gitconfig"] {
+        if !(kind_of(path) is .Some(.File)) { continue }
+        let .Ok(text) = try read(path) else { return false }
+        let lower = std.text.ascii_lower_str(text)
+        if lower.contains("diff") || lower.contains("include") || lower.contains("attributesfile") || lower.contains("autocrlf") { return false }
+    }
+    true
+}
+
+pub fn Repo.preview(repo: Repo, r: Record, t: Touch) -> Option<(Change, str)> needs { Disk } {
+    if t.size > 65536 || t.path.contains("\\") || t.path.contains("\"") { return .None }
+    for byte in std.bytes.of_str(t.path) { if byte < 32 || byte == 127 { return .None } }
+    if !repo.plain_config() { return .None }
+    let original = join(r.source, t.path)
+    let upper = join(repo.tree, t.path)
+    let .Ok(real) = try std.sys.Fs.resolve(original) else { return .None }
+    let .Ok(before) = try std.sys.Fs.lstat(original) else { return .None }
+    let .Ok(after) = try std.sys.Fs.lstat(upper) else { return .None }
+    if real != original || !(before.kind is .File) || before.len != t.size ||
+        !(after.kind is .File) || (after.mode & 64) != (t.mode & 64) { return .None }
+    let base = verified_blob(original, t.size, t.oid) ?? return .None
+    let .Ok(data) = try std.sys.Fs.read_regular_bounded_nofollow(upper, 65536) else { return .None }
+    let a = std.text.from_utf8_slice(base.view_of()) ?? return .None
+    let b = std.text.from_utf8_slice(data.view_of()) ?? return .None
+    let patch = simple_patch(t.path, a, b) ?? return .None
+    let object = std.bytes.Bytes.new()
+    object.push_str("blob ${data.len()}\0")
+    object.push_bytes(data.view_of())
+    let blob = hex(std.crypto.sha1(object.view_of())[0..20])
+    let mode = if t.mode & 64 != 0 { "100755" } else { "100644" }
+    .Some((Change { path: t.path.clone(), previous: t.oid.clone(), kind: "M", before: mode.clone(), after: mode.clone(), blob }, patch))
+}

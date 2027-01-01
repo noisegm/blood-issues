@@ -13,6 +13,7 @@ pub struct Cache {
     pub limit: u64
     pub dir: str
     pub held: Unwritten
+    pub touched: Map<str, bool> = Map.new()
 }
 
 pub fn Cache.trim(mut c: Cache) {
@@ -63,21 +64,27 @@ priv fn Cache.local_blob(mut c: Cache, x: Export, path: str, n: Node) -> bool ne
     if !(real is .Ok(found) && found == at) { return false }
     let stat = try std.sys.Fs.lstat(at)
     if !(stat is .Ok(info) && info.kind is .File && info.len == n.size) { return false }
-    let opened = try std.sys.Fs.open(at, .ReadNonBlockNoFollow)
-    let .Ok(fd) = opened else { return false }
-    defer std.sys.Fs.close_quiet(move fd)
-    let bytes = std.bytes.Bytes.new()
-    bytes.push_str("blob ${n.size}\0")
-    let start = bytes.len()
-    while bytes.len() - start < n.size {
-        let offset = bytes.len() - start
-        let got = try std.sys.Fs.read_at(fd, offset, n.size - offset, mut bytes)
-        if !(got is .Ok(count) && count > 0) { return false }
-    }
-    if hex(std.crypto.sha1(bytes.view_of())[0..20]) != n.oid { return false }
-    c.blobs.insert(n.oid.clone(), bytes.view_of()[start..bytes.len()].to_vec())
+    let data = verified_blob(at, n.size, n.oid) ?? return false
+    c.blobs.insert(n.oid.clone(), data)
     c.bytes += n.size
     true
+}
+
+/// Read regular file bytes only if they exactly match a Git index entry.
+pub fn verified_blob(at: str, size: u64, oid: str) -> Option<Vec<u8>> needs { Disk } {
+    let opened = try std.sys.Fs.open(at, .ReadNonBlockNoFollow)
+    let .Ok(fd) = opened else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("blob ${size}\0")
+    let start = bytes.len()
+    while bytes.len() - start < size {
+        let offset = bytes.len() - start
+        let got = try std.sys.Fs.read_at(fd, offset, size - offset, mut bytes)
+        if !(got is .Ok(count) && count > 0) { return .None }
+    }
+    if hex(std.crypto.sha1(bytes.view_of())[0..20]) != oid { return .None }
+    .Some(bytes.view_of()[start..bytes.len()].to_vec())
 }
 
 /// Gets the files that tend to be read next together with `path`: those beside
@@ -180,8 +187,20 @@ pub fn Export.own_dirs(e: Export, path: str) needs { Disk } fails { std.sys.IoEr
 }
 
 /// Copies what is below at `path` into the writable folder.
-pub fn Export.own(e: Export, path: str, mut cache: Cache) needs { Disk } fails { Refused, std.sys.IoError, std.os.Errno } {
+pub fn Export.own(e: Export, path: str, mut cache: Cache, truncate: bool = false) needs { Disk } fails { Refused, std.sys.IoError, std.os.Errno } {
     let node = e.find(path) ?? fail std.os.Errno { code: std.os.ENOENT }
+    // Coalesce writes between CLI flush barriers, including writes to
+    // inodes copied up before the preceding review.
+    if !e.generation.is_empty() {
+        let key = "${e.generation}/$path"
+        if !node.own || !cache.touched.contains(key) {
+            if cache.touched.len() >= 2048 { cache.touched = Map.new() }
+            cache.touched.insert(key, true)
+            if e.tree.get_view(path) is .Some(lower) && lower.kind == FILE {
+                e.journal(path, lower.oid, lower.size, lower.mode)
+            } else if !node.own { e.journal(path) }
+        }
+    }
     if node.own { return }
     e.own_dirs(parent_of(path))?
     let full = join(e.upper, path)
@@ -192,9 +211,16 @@ pub fn Export.own(e: Export, path: str, mut cache: Cache) needs { Disk } fails {
         let target = if node.disk.is_empty() { std.text.from_utf8_slice(cache.content(e.store, node.oid)?.view_of()) catch { std.Malformed { .. } => "", _ => ? } } else { std.sys.Fs.read_link(node.disk)? }
         std.sys.Fs.symlink(target, full)?
     } else {
-        let bytes = if node.disk.is_empty() { cache.content(e.store, node.oid)? } else { std.sys.Fs.read(node.disk)? }
-        std.sys.Fs.write(full, bytes)?
+        // A truncate-to-zero needs only the inode and mode. For partial
+        // writes, preserve the original bytes before publishing success.
+        let bytes: Vec<u8> = if truncate { [] } else if node.disk.is_empty() { cache.content(e.store, node.oid)? } else { std.sys.Fs.read(node.disk)? }
+        let fd = std.sys.Fs.open(full, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let complete = false
+        defer { if !complete { let _ = try std.sys.Fs.remove(full) } }
+        if !bytes.is_empty() { std.sys.Fs.write_all(fd, bytes.view_of())? }
         set_mode(full, node.mode)?
+        complete = true
         if node.mtime > 0 { set_times(full, node.mtime, node.mtime)? }
     }
     e.restore(path, above)?
@@ -212,6 +238,7 @@ pub fn Export.link(mut e: Export, from: str, to: str, mut cache: Cache) needs { 
     if node.kind == DIR { fail std.os.Errno { code: std.os.EPERM } }
     if e.find(to) is .Some(_) { fail std.os.Errno { code: std.os.EEXIST } }
     e.own(from, mut cache)?
+    e.journal(to)
     e.own_dirs(parent_of(to))?
     std.sys.Fs.link_os(std.path.OsPath.from_str(join(e.upper, from)), std.path.OsPath.from_str(join(e.upper, to)))?
     let id = e.node_id(from)
@@ -244,6 +271,7 @@ priv fn Export.take_out(mut e: Export, path: str, dir: bool) needs { Disk } fail
     if dir && !e.names(path).is_empty() { fail std.os.Errno { code: std.os.ENOTEMPTY } }
     // What is left in it is not shown, so the one who removes it cannot.
     if dir { for name in e.all_names(path) { e.take_out(join(path, name), false)? } }
+    e.journal(path)
     e.note_dropped(path)?
     if node.own {
         if node.kind == DIR { remove_dir(node.disk)? } else { std.sys.Fs.remove(node.disk)? }
@@ -272,6 +300,8 @@ pub fn Export.rename(mut e: Export, from: str, to: str, mut cache: Cache) needs 
     // macOS moves and removes `._` files itself, after it has renamed, and loses
     // the attributes if one is not where it left it. So they are left alone.
     if e.find(to) is .Some(old) { e.take_out(to, old.kind == DIR)? }
+    e.journal(from)
+    e.journal(to)
     e.own_tree(from, mut cache)?
     e.own_dirs(parent_of(to))?
     std.sys.Fs.rename(join(e.upper, from), join(e.upper, to))?

@@ -98,9 +98,19 @@ pub fn Places.matching(p: Places, f: Filter) -> Vec<Record> needs { Disk } fails
 /// How many changed files would be lost with the checkout: those not on a
 /// branch, unless a snapshot holds the files as they are.
 pub fn Places.unsaved(p: Places, r: Record) -> u64 needs { Disk } fails { Refused } {
-    let left = if r.landed.is_empty() { p.work_done(r)?.1.len() } else { p.loose(r, r.landed)?.len() }
+    // rm and prune hold the checkout lock. Reuse the validated review
+    // and compare snapshots against the very same tree.
+    let now = ""
+    let left: u64 = 0
+    if r.landed.is_empty() {
+        let done = p.work_done(r, false, p.track_mount(r))?
+        left = done.1.len()
+        now = done.0.clone()
+    } else {
+        left = p.loose(r, r.landed)?.len()
+        if left > 0 && !r.snaps.is_empty() { now = p.snapshot(r)? }
+    }
     if left == 0 { return 0 }
-    let now = p.snapshot(r)?
     for s in r.snaps { if s.tree == now { return 0 } }
     left
 }

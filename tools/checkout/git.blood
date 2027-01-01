@@ -9,6 +9,8 @@ pub struct Refused {
 pub bundle Disk = { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Random, std.tasks.Tasks, Mac, Passing, std.os.Libc, std.sys.Poll }
 
 pub shareable extern service Mac {
+    fn unmount(path: std.ffi.CStr) -> i32 = "checkout_unmount"
+    fn mounted(path: std.ffi.CStr) -> i32 = "checkout_mounted"
     priv fn clonefile(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "clonefile"
     fn lchmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "lchmod"
     fn lutimes(path: std.ffi.CStr, times: [u8]) -> i32 fails { std.os.Errno } = "lutimes"
@@ -29,9 +31,7 @@ pub struct Repo {
     pub index: str = ""
 }
 
-/// Runs git and gives back its exit code and output, or lets it print straight
-/// to ours with `show`. `stdin` is a file.
-pub fn call(args: Vec<str>, index: str, stdin: str, show: bool) -> (i32, str, str) needs { Disk } fails { Refused } {
+priv fn git_command(args: Vec<str>, index: str, stdin: str, show: bool) -> std.sys.Command needs { Disk } {
     // A caller inside a hook has these set, and they would point git elsewhere.
     let omit: Vec<str> = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX", "GIT_COMMON_DIR"]
     let env = ["${pair.0}=${pair.1}" for pair in std.sys.Env.vars() if !omit.contains(pair.0)]
@@ -47,11 +47,34 @@ pub fn call(args: Vec<str>, index: str, stdin: str, show: bool) -> (i32, str, st
     for a in args { std.sys.arg(mut cmd, a) }
     cmd.stdout = if show { .Inherit } else { .Capture }
     cmd.stderr = .Capture
+    cmd
+}
+
+/// Run Git with an optional file-backed stdin and optionally inherit stdout.
+pub fn call(args: Vec<str>, index: str, stdin: str, show: bool) -> (i32, str, str) needs { Disk } fails { Refused } {
+    let cmd = git_command(args, index, stdin, show)
     try {
         let done = std.sys.Process.run_status(cmd)?
         let code: i32 = match done.status { .Code { code } => code.to_i32(), .Signal { number } => 128 + number.to_i32(), .Unknown => 255 }
         (code, done.stdout.clone(), done.stderr.clone())
     } catch { std.sys.IoError { kind, .. } => fail Refused { why: "cannot run git: ${kind.message()}" } }
+}
+
+/// Two independent source queries, with the same environment as ask().
+pub fn ask_pair(dir: str, first: Vec<str>, second: Vec<str>) -> (Option<str>, Option<str>) needs { Disk } fails { Refused } {
+    let jobs: Vec<std.sys.Command> = []
+    for args in [first.clone(), second.clone()] {
+        let all: Vec<str> = ["-C", dir.clone()]
+        for a in args { all.push(a.clone()) }
+        jobs.push(git_command(all, "", "", false))
+    }
+    let .Ok(done) = try std.sys.run_batch(jobs, 2) else { fail Refused { why: "cannot run Git in $dir" } }
+    let replies: Vec<Option<str>> = []
+    for result in done {
+        if result.status is .Code(code) && code == 0 { replies.push(.Some(std.text.trim_end(result.stdout))) }
+        else { replies.push(.None) }
+    }
+    (replies[0].clone(), replies[1].clone())
 }
 
 /// Runs git in `dir` as anyone would, for questions about the source folder.
@@ -74,6 +97,40 @@ pub fn Repo.try_git(r: Repo, args: [str], stdin: str = "") -> (i32, str, str) ne
     let all: Vec<str> = ["--git-dir=${r.store}", "--work-tree=${r.tree}", "-C", r.tree.clone(), "--literal-pathspecs"]
     for a in args { all.push(a.clone()) }
     call(all, r.index, stdin, false)?
+}
+
+/// The raw change list and patch both describe the locked private index.
+pub fn review_args(base: str) -> Vec<str> {
+    ["-c", "core.quotePath=false", "diff-index", "--cached", "-r", "--raw", "-z", "--no-abbrev", "-p", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", base.clone(), "--"]
+}
+
+/// Generate a tree alongside an independent read (patch or Git version).
+pub fn Repo.write_tree_with(r: Repo, args: Vec<str>) -> (str, str) needs { Disk } fails { Refused } {
+    let result = r.review_batch(args, false)?
+    (result.0.clone(), result.1.clone())
+}
+
+/// Materialize a native preview. The read-only commands can run beside
+/// write-tree, which only updates the index's cache-tree extension.
+pub fn Repo.snapshot_review(r: Repo, base: str, applying: bool) -> (str, str, Option<str>) needs { Disk } fails { Refused } {
+    r.review_batch(["diff-index", "--cached", "-r", "--raw", "-z", "--no-abbrev", "--no-renames", base.clone(), "--"], applying)?
+}
+
+priv fn Repo.review_batch(r: Repo, query: Vec<str>, applying: bool) -> (str, str, Option<str>) needs { Disk } fails { Refused } {
+    let commands: Vec<Vec<str>> = [["write-tree"], query.clone()]
+    if applying { commands.push(["version"]) }
+    let jobs: Vec<std.sys.Command> = []
+    for args in commands {
+        let all: Vec<str> = ["--git-dir=${r.store}", "--work-tree=${r.tree}", "-C", r.tree.clone(), "--literal-pathspecs"]
+        for arg in args { all.push(arg.clone()) }
+        jobs.push(git_command(all, r.index, "", false))
+    }
+    let .Ok(done) = try std.sys.run_batch(jobs, jobs.len()) else { fail Refused { why: "cannot start Git to save the checkout" } }
+    for result in done {
+        if !(result.status is .Code(code) && code == 0) { fail Refused { why: "git review: ${std.text.trim(result.stderr)}" } }
+    }
+    let version: Option<str> = if applying { .Some(std.text.trim(done[2].stdout)) } else { .None }
+    (std.text.trim(done[0].stdout), done[1].stdout.clone(), version)
 }
 
 /// Runs git with its output going straight to ours, whatever bytes it holds.
@@ -117,7 +174,11 @@ pub struct Change {
 }
 
 pub fn Repo.changes(r: Repo, from: str, to: str) -> Vec<Change> needs { Disk } fails { Refused } {
-    let parts = items(r.git(["diff-tree", "-r", "-z", "--no-renames", from.clone(), to.clone()])?)
+    parse_changes(r.git(["diff-tree", "-r", "-z", "--no-renames", from.clone(), to.clone()])?)?
+}
+
+pub fn parse_changes(raw: str) -> Vec<Change> fails { Refused } {
+    let parts = items(raw)
     let out: Vec<Change> = []
     let at: u64 = 0
     while at + 1 < parts.len() {
@@ -198,15 +259,33 @@ priv fn copy(from: str, to: str) needs { Disk } fails { Refused } {
 }
 
 /// Moves the checkout at `path` out of sight and leaves deleting it, which
-/// takes seconds, to a process that outlives us. That one also takes what an
-/// earlier one did not finish.
+/// takes seconds, to a process that outlives us.
 pub fn discard(work: str, path: str) needs { Disk } fails { Refused, std.sys.IoError } {
     zfs_release(path)?
     if kind_of(path) is .None { return }
-    std.sys.Fs.rename(path, std.path.join(work, "$REMOVED${std.sys.Clock.wall().ns}"))?
-    let cmd = std.sys.command("/bin/sh")
-    for a in ["-c", "nohup /bin/rm -rf -- \"$$0/$REMOVED\"* </dev/null >/dev/null 2>&1 &", work.clone()] { std.sys.arg(mut cmd, a) }
-    let _ = std.sys.Process.run_status(cmd)?
+    retire_tree(work, path)?
+}
+
+/// Detach atomically on the same volume. Give the detached process only
+/// that unique name, never a wildcard or a name an agent will reuse.
+pub fn retire_tree(parent: str, path: str) needs { Disk } fails { std.sys.IoError } {
+    let trash = join(parent, "$REMOVED${Mac.getpid()}-${now_ns()}")
+    std.sys.Fs.rename(path, trash)?
+    let cmd = std.sys.command("/bin/rm")
+    for a in ["-rf", "--", trash.clone()] { std.sys.arg(mut cmd, a) }
+    let started = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })
+    match started {
+        .Err(_) => {},
+        .Ok(child) => match child.detach() {
+            .Ok(_) => return,
+            .Err(back) => {
+                let std.sys.IoDetachError { child, error } = back
+                child.abort()
+                let _ = error
+            },
+        },
+    }
+    std.sys.Fs.remove_tree(trash)?
 }
 
 /// No checkout can have such a name.

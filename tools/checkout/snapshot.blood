@@ -1,0 +1,163 @@
+namespace checkout
+
+/// Publish a complete file in the private store. Callers hold the checkout
+/// lock. An interrupted optimization may leave an unreachable loose object,
+/// but must never leave a partially written index or object.
+priv fn publish_file(path: str, data: [u8]) -> bool needs { Disk } {
+    let temp = "$path.tmp-${Mac.getpid()}-${now_ns()}"
+    let .Ok(fd) = try std.sys.Fs.open(temp, .CreateNew) else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    if (try std.sys.Fs.write_all(fd, data)) is .Ok(_) && (try std.sys.Fs.rename(temp, path)) is .Ok(_) { return true }
+    let _ = try std.sys.Fs.remove(temp)
+    false
+}
+
+/// Git loose objects are zlib streams. One uncompressed DEFLATE block
+/// keeps the writer bounded and needs no platform-specific codec. Larger
+/// objects use Git. Adler-32 covers the Git header as well as the payload.
+priv fn Repo.loose_object(repo: Repo, id: str, data: [u8]) -> bool needs { Disk } {
+    if data.len() > 65535 { return false }
+    let dir = "${repo.store}/objects/${id[0..2]}"
+    let dest = join(dir, id[2..40].clone())
+    if kind_of(dest) is .Some(.File) { return true }
+    if (try folder(dir)) is .Err(_) { return false }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(120)
+    out.push_byte(1)
+    out.push_byte(1)
+    out.push_u16_le(data.len().to_u16())
+    out.push_u16_le((65535 - data.len()).to_u16())
+    out.push_bytes(data)
+    let a: u32 = 1
+    let b: u32 = 0
+    for byte in data {
+        a = (a + byte.to_u32()) % 65521
+        b = (b + a) % 65521
+    }
+    out.push_u32_be((b << 16) | a)
+    publish_file(dest, out.view_of())
+}
+
+priv fn object_bytes(kind: str, data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("$kind ${data.len()}\0")
+    out.push_bytes(data)
+    out
+}
+
+/// Git orders a directory as if its name ended in '/'. Its leaves are
+/// contiguous in a stage-zero index. Fold them as we leave each prefix.
+priv struct TreeLevel {
+    prefix: str
+    name: str
+    old: std.bytes.Bytes
+    next: std.bytes.Bytes
+    changed: bool = false
+}
+
+priv fn level(prefix: str, name: str) -> TreeLevel {
+    TreeLevel { prefix: prefix.clone(), name: name.clone(), old: std.bytes.Bytes.new(), next: std.bytes.Bytes.new() }
+}
+
+priv fn Repo.ascend(repo: Repo, child: TreeLevel, mut parents: Vec<TreeLevel>, mut subtrees: Vec<str>) -> Option<TreeLevel> needs { Disk } {
+    let found: Option<TreeLevel> = try parents.pop()
+    let parent = found ?? return .None
+    let before = object_bytes("tree", child.old.view_of())
+    let original = std.crypto.sha1(before.view_of())
+    parent.old.push_str("40000 ${child.name}\0")
+    parent.next.push_str("40000 ${child.name}\0")
+    parent.old.push_bytes(original[0..20])
+    if child.changed {
+        let tree = object_bytes("tree", child.next.view_of())
+        let digest = std.crypto.sha1(tree.view_of())
+        let id = hex(digest[0..20])
+        if !repo.loose_object(id, tree.view_of()) { return .None }
+        subtrees.push(id)
+        parent.next.push_bytes(digest[0..20])
+        parent.changed = true
+    } else { parent.next.push_bytes(original[0..20]) }
+    .Some(parent)
+}
+
+/// Only ordinary v2 indexes with a single reviewed replacement.
+/// Reconstruct the original tree before trusting the parsed entries. Keep
+/// all unchanged records, invalidate the changed stat fields, and omit the
+/// optional cache-tree extension, whose object ID would now be stale.
+pub fn Repo.save_preview(repo: Repo, base: str, change: Change, mut subtrees: Vec<str>) -> Option<str> needs { Disk } {
+    if !repo.plain_config() { return .None }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(join(repo.tree, change.path), 65500) else { return .None }
+    let blob = object_bytes("blob", bytes.view_of())
+    let digest = std.crypto.sha1(blob.view_of())
+    if hex(digest[0..20]) != change.blob { return .None }
+    let file = join(repo.store, "index")
+    let .Ok(raw) = try std.sys.Fs.read_regular_bounded_nofollow(file, 131072) else { return .None }
+    if raw.len() < 32 || std.bytes.load_u32_be(raw.view_of(), 0) != 0x44495243 ||
+        std.bytes.load_u32_be(raw.view_of(), 4) != 2 { return .None }
+    let count = std.bytes.load_u32_be(raw.view_of(), 8).to_u64()
+    let end = raw.len() - 20
+    let at: u64 = 12
+    let index = std.bytes.Bytes.new()
+    index.push_bytes(raw.view_of()[0..12])
+    let parents: Vec<TreeLevel> = []
+    let here = level("", "")
+    let found = false
+    for _ in 0..count {
+        if at + 62 > end { return .None }
+        let flags = std.bytes.load_u16_be(raw.view_of(), at + 60).to_u64()
+        if flags == 0 || flags >= 4095 { return .None }
+        let stop = at + ((62 + flags + 8) / 8) * 8
+        if stop > end || raw.view_of()[at+62+flags] != 0 { return .None }
+        let name = std.text.from_utf8_slice(raw.view_of()[at+62..at+62+flags]) ?? return .None
+        while !name.starts_with(here.prefix) {
+            here = repo.ascend(here, mut parents, mut subtrees) ?? return .None
+        }
+        let leaf = std.path.file_name(name) ?? return .None
+        if leaf == ".gitattributes" || !plain(leaf) { return .None }
+        let dir = std.path.parent(name) ?? ""
+        if !dir.is_empty() && "$dir/" != here.prefix {
+            let suffix = dir[here.prefix.len()..dir.len()].clone()
+            for part in std.text.split(suffix, "/") {
+                if !plain(part) || part == ".git" { return .None }
+                let prefix = "${here.prefix}$part/"
+                parents.push(move here)
+                here = level(prefix, part)
+            }
+        }
+        let mode = match std.bytes.load_u32_be(raw.view_of(), at + 24) {
+            33188 => "100644", 33261 => "100755", _ => return .None,
+        }
+        here.old.push_str("$mode $leaf\0")
+        here.next.push_str("$mode $leaf\0")
+        here.old.push_bytes(raw.view_of()[at+40..at+60])
+        if name == change.path {
+            if found || mode != change.before || hex(raw.view_of()[at+40..at+60]) != change.previous { return .None }
+            found = true
+            here.changed = true
+            here.next.push_bytes(digest[0..20])
+            for _ in 0..6 { index.push_u32_be(0) }
+            index.push_bytes(raw.view_of()[at+24..at+28])
+            for _ in 0..3 { index.push_u32_be(0) }
+            index.push_bytes(digest[0..20])
+            index.push_bytes(raw.view_of()[at+60..stop])
+        } else {
+            here.next.push_bytes(raw.view_of()[at+40..at+60])
+            index.push_bytes(raw.view_of()[at..stop])
+        }
+        at = stop
+    }
+    while !parents.is_empty() {
+        here = repo.ascend(here, mut parents, mut subtrees) ?? return .None
+    }
+    if !found || here.next.len() > 65500 { return .None }
+    if at != end && (at + 8 > end || std.bytes.load_u32_be(raw.view_of(), at) != 0x54524545 ||
+        at + 8 + std.bytes.load_u32_be(raw.view_of(), at+4).to_u64() != end) { return .None }
+    let original = object_bytes("tree", here.old.view_of())
+    if hex(std.crypto.sha1(original.view_of())[0..20]) != base { return .None }
+    let tree = object_bytes("tree", here.next.view_of())
+    let id = hex(std.crypto.sha1(tree.view_of())[0..20])
+    let checksum = std.crypto.sha1(index.view_of())
+    index.push_bytes(checksum[0..20])
+    if !repo.loose_object(change.blob, blob.view_of()) || !repo.loose_object(id, tree.view_of()) ||
+        !publish_file(file, index.view_of()) { return .None }
+    .Some(id)
+}

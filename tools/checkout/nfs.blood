@@ -141,7 +141,7 @@ pub fn write_file(n: Node, at: u64, data: [u8], size: Option<u64>) needs { Disk 
 }
 
 pub fn apply_sattr(x: Export, path: str, a: Sattr, mut cache: Cache) needs { Disk } fails { Refused, std.sys.IoError, std.os.Errno } {
-    x.own(path, mut cache)?
+    x.own(path, mut cache, a.size == .Some(0))?
     let n = x.find(path) ?? fail std.os.Errno { code: std.os.ENOENT }
     if a.size is .Some(len) && n.kind == FILE { write_file(n, 0, [], .Some(len))? }
     if a.mode is .Some(mode) && n.kind != LINK { set_mode(n.disk, mode)? }
@@ -196,6 +196,7 @@ pub fn make(mut x: Export, dir: str, name: str, kind: u32, mode: u32, target: st
         if exclusive || kind != FILE || old.kind != FILE { fail std.os.Errno { code: std.os.EEXIST } }
         return path
     }
+    x.journal(path)
     x.own_dirs(dir)?
     let full = join(x.upper, path)
     if kind == DIR {
