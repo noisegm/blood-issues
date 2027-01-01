@@ -119,8 +119,14 @@ pub fn Places.link_git(p: Places, r: Record, common_path: str = "") needs { Disk
         config_set(file, "$remote.tagOpt", "--no-tags")?
     }
     let source_config = std.path.join(common, "config")
-    if (try read(source_config)) is .Ok(text) && text.contains("\n[include]\n\tpath = ovnfs-remotes\n") { return }
-    let included = ask(r.source, ["config", "--local", "--get-all", "include.path"])? ?? ""
+    // A new repository has no include section. Ask Git to interpret
+    // nontrivial configurations, including mixed case and quoted paths.
+    let needs_query = true
+    if (try read(source_config)) is .Ok(text) {
+        if text.contains("\n[include]\n\tpath = ovnfs-remotes\n") { return }
+        needs_query = std.text.lower(text).contains("include")
+    }
+    let included = if needs_query { ask(r.source, ["config", "--local", "--get-all", "include.path"])? ?? "" } else { "" }
     if !std.text.lines(included).contains(REMOTES) {
         if ask(r.source, ["config", "--local", "--add", "include.path", REMOTES])? is .None { fail Refused { why: "cannot add the remote of ${r.name} to ${r.source}" } }
     }

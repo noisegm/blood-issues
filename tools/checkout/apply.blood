@@ -175,7 +175,8 @@ pub fn Places.apply(p: Places, r: Record, dry: bool, force: bool, atomic: bool) 
         let direct = Repo { store: mine.store.clone(), tree: record.source.clone() }
         // These stat records describe a different working directory. Git
         // must compare inode and device even when size and mtime agree.
-        direct.feed(["-c", "core.checkStat=default", "-c", "core.trustctime=true", "checkout-index", "-f", "-z", "--stdin"], [changed[0].path.clone()])?
+        // One literal path needs neither a temporary path list nor a shell.
+        direct.git(["-c", "core.checkStat=default", "-c", "core.trustctime=true", "checkout-index", "-f", "--", changed[0].path.clone()])?
         record.base = theirs.clone()
         record.unresolved = []
         p.save(record)?
@@ -266,6 +267,17 @@ priv fn Repo.matches_original(r: Repo, change: Change) -> bool needs { Disk } fa
     let path = std.path.join(r.tree, change.path)
     let .Ok(st) = try std.sys.Fs.lstat(path) else { return false }
     if !(st.kind is .File) || (st.mode & 64 != 0) != (change.before == "100755") { return false }
+    // Git hashes unfiltered bytes here. For small regular files use the
+    // same blob representation as Cache.local_blob, with a bounded read.
+    // Leave larger files and other repository formats to Git.
+    if change.previous.len() == 40 && st.len <= 1_048_576 {
+        if (try std.sys.Fs.read_regular_bounded_nofollow(path, 1_048_576)) is .Ok(data) {
+            let blob = std.bytes.Bytes.new()
+            blob.push_str("blob ${data.len()}\0")
+            blob.push_bytes(data.view_of())
+            return hex(std.crypto.sha1(blob.view_of())[0..20]) == change.previous
+        }
+    }
     std.text.trim(r.git(["hash-object", "--no-filters", "--", change.path.clone()])?) == change.previous
 }
 
