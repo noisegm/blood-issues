@@ -33,7 +33,7 @@ priv fn Hall.forget(mut h: Hall, fd: i32) {
     }
 }
 
-priv fn send_line(fd: i32, mut poll: std.sys.Poller, mut sides: Map<i32, Side>, line: str) needs { std.sys.Net, std.sys.Poll } {
+priv fn send_line(fd: i32, mut poll: std.sys.Poller, mut sides: Map<i32, Side>, line: str) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
     let f = std.os.from_raw(fd)
     let sent = try std.sys.Net.send(f, "$line\n")
     let _ = std.os.into_raw(move f)

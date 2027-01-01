@@ -988,7 +988,7 @@ priv fn response(asked: [u8], status: u32, body: [u8], id: Option<u64>) -> std.b
 
 /// Sends what has become due to those who waited. Nothing is sent to one that
 /// has gone.
-priv fn Smb.deliver(mut s: Smb, mut clients: Map<i32, Client>) needs { std.sys.Net, std.sys.Stdio } {
+priv fn Smb.deliver(mut s: Smb, mut clients: Map<i32, Client>) needs { std.os.Libc, std.sys.Net, std.sys.Stdio } {
     for d in s.done {
         let c = clients.shift_remove(d.client) ?? continue
         let reply = response(d.asked.view_of(), d.status, d.body.view_of(), .Some(d.id))

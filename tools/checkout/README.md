@@ -762,7 +762,7 @@ two files, though they remain one on disk.
 ## Windows drive from WSL
 
 To launch from PowerShell, build the pair on x86-64 Linux with Go, Blood
-0.0.23 and `file`. Run
+0.0.30 and `file`. Run
 `bash tools/checkout/build-windows.sh --wsl /tmp/checkout-win` from the
 repository root. Copy both files together to a folder visible to WSL.
 Run `.\checkout.exe --help` from that folder. Set `CHECKOUT_WSL_DISTRO` to
@@ -825,9 +825,7 @@ separately for clients and tests.
   `kfs.test.mjs` is a userspace guest. A real guest still needs the module and a
   VMM doorbell.
 - A standalone Windows engine without WSL. `bash tools/checkout/build-windows.sh`
-  requests `x86_64-pc-windows-msvc` and checks the PE file type. Blood 0.0.23
-  now reaches the native link step. The Linux E2B image lacks the Windows
-  SDK and MSVC libraries. The Windows target uses socket polling through
+  requests `x86_64-pc-windows-msvc` and checks the PE file type. Cross-linking requires the Windows SDK and MSVC libraries. The Windows target uses socket polling through
   Blood and falls back to the relay for connections that would need port
   sharing. Both drive mappings use the Linux engine and still need a live
   Windows test.
@@ -897,9 +895,16 @@ more), three runs each: `new` 5.2 to 6.1 s, `rm` 0.2 to 0.3 s; `ovnfs new` took
 
 ## Tests
 
-Build `checkout` with Blood 0.0.23. Use Git 2.50 or newer for `apply`.
+Build `checkout` with Blood 0.0.30. Use Git 2.50 or newer for `apply`.
 
     blood build -o checkout && node --test --test-concurrency=1 *.test.mjs
+
+To test guest access on an Apple Silicon Mac, build Blood MicroVM in a sibling
+`blood-microvm` clone. Set `MICROVM_BIN` to its absolute `out/microvm` path and
+`MICROVM_KERNEL` to a compatible guest kernel. For a different clone layout,
+set `MICROVM_TOOLS_DIR` to that clone's `tools/microvm` directory. Run
+`node --test vm.test.mjs` here. The two cases request a copy and a real lazy
+mount explicitly so a copy fallback cannot pass as a mount.
 
 `serve.test.mjs` mounts for real and starts an `sshd` of its own on 127.0.0.1.
 On Linux, ordinary mounts use `/dev/fuse` and `fusermount3`. The NFSv3 and NFSv4

@@ -114,7 +114,7 @@ pub fn punch_from(raw: i32, at: str) -> Option<std.os.Fd> needs { Disk, std.os.L
 
 /// Where the other end of a connection is, as `ADDRESS:PORT`.
 pub fn seen_at(raw: i32) -> str needs { std.os.Libc } fails { std.os.Errno } {
-    // Blood 0.0.23 exposes the Winsock peer IP but not its remote port.
+    // Blood 0.0.30 exposes the Winsock peer IP but not its remote port.
     // Decline the optional direct route so join_sides relays both streams.
     if std.os.target() is .Windows { fail std.os.Errno { code: std.os.ENOPROTOOPT } }
     let addr = std.os.sockaddr_in(0, 0)

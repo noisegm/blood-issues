@@ -10,7 +10,7 @@ pub const ALL: str = "@all"
 /// connection may walk there again.
 pub fn Share.open_listing(mut s: Share, ticket: str, conn: u64) -> bool needs { Disk, std.sys.Stdio } {
     let path = "$ALL/$ticket"
-    if s.v4.walked.get_view(path) is .Some(held) { return held.to_owned() / 4294967296 == conn }
+    if s.v4.walked.get_view(path) is .Some(held) { return held / 4294967296 == conn }
     let said: Option<Option<str>> = try claim(s.tickets, ticket)
     let .Some(.Some(what)) = said else { return false }
     let meant = asked_for(what)
@@ -44,7 +44,7 @@ pub fn Share.listed_child(mut s: Share, p: Places, listing: str, name: str, conn
     if !s.v4.walked.contains(listing) || !is_name(name) { return .None }
     let path = "$listing/$name"
     if s.v4.walked.get_view(path) is .Some(held) {
-        let id = (held.to_owned() % 4294967296).to_u32()
+        let id = (held % 4294967296).to_u32()
         if s.exports.get_view(id) is .Some(x) && x.name == name { return .Some(id) }
     }
     try {

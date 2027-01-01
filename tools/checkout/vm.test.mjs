@@ -2,12 +2,16 @@
 // tools/microvm: MICROVM_BIN=… MICROVM_KERNEL=… node --test vm.test.mjs
 import assert from "node:assert/strict";
 import { cpSync, existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { lab, mountTable } from "./lab.mjs";
 
 const skip = process.platform !== "darwin" || !process.env.MICROVM_BIN;
-const { box } = skip ? {} : await import("../microvm/box.mjs");
+const kit = process.env.MICROVM_TOOLS_DIR
+  ? resolve(process.env.MICROVM_TOOLS_DIR)
+  : resolve(import.meta.dirname, "../../../blood-microvm/tools/microvm");
+const { box } = skip ? {} : await import(pathToFileURL(join(kit, "box.mjs")).href);
 
 for (const copied of [true, false]) {
   test(`a machine works in a ${copied ? "copied" : "mounted"} checkout`, { skip }, (t) => {
@@ -16,7 +20,7 @@ for (const copied of [true, false]) {
     cpSync(join(b.folder("kit"), "probe"), join(l.src, "probe"));
     l.git("add", "-A");
     l.git("commit", "-qm", "probe");
-    l.ok("new", ".", "--name", "c", ...(copied ? ["--copy"] : []));
+    l.ok("new", ".", "--name", "c", copied ? "--copy" : "--lazy");
     assert.equal(mountTable().includes(l.work), !copied);
     b.ok("start", "m", "--dir", l.work, "--rw");
     assert.equal(b.probe("m", "read", "/work/note"), "from the Mac\n");

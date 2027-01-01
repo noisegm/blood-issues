@@ -33,12 +33,12 @@ test("the Windows build target is recorded and reports when PE cannot be emitted
   const script = join(here, "build-windows.sh");
   const text = readFileSync(script, "utf8");
   assert.match(text, /x86_64-pc-windows-msvc/);
-  assert.match(text, /BLOOD_TOOLCHAIN:-0.0.23/);
+  assert.match(text, /BLOOD_TOOLCHAIN:-0.0.30/);
   const ran = spawnSync("bash", [script, exe], {
     encoding: "utf8",
     env: {
       ...process.env,
-      BLOOD_TOOLCHAIN: "0.0.23",
+      BLOOD_TOOLCHAIN: "0.0.30",
       PATH: `${process.env.HOME}/.blood/bin:${process.env.PATH}`,
     },
     timeout: 120_000,

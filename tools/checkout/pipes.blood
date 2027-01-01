@@ -18,7 +18,7 @@ pub struct Side {
     pub told: bool = false
 }
 
-pub fn close_socket(fd: i32) needs { std.sys.Net } {
+pub fn close_socket(fd: i32) needs { std.os.Libc, std.sys.Net } {
     let f = std.os.from_raw(fd)
     std.sys.Net.close_quiet(move f)
 }
@@ -39,7 +39,7 @@ pub fn accepted(move got: Result<std.os.Fd, std.sys.IoError>) -> Option<std.os.F
 }
 
 /// Makes a socket ours to poll, and gives its number.
-pub fn adopt(move f: std.os.Fd, mut poll: std.sys.Poller, mut sides: Map<i32, Side>) -> i32 needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+pub fn adopt(move f: std.os.Fd, mut poll: std.sys.Poller, mut sides: Map<i32, Side>) -> i32 needs { std.os.Libc, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let fd = std.os.into_raw(move f)
     let f2 = std.os.from_raw(fd)
     let set = try std.sys.Net.set_nonblocking(f2, true)
@@ -50,7 +50,7 @@ pub fn adopt(move f: std.os.Fd, mut poll: std.sys.Poller, mut sides: Map<i32, Si
     fd
 }
 
-pub fn drop_side(fd: i32, mut poll: std.sys.Poller, mut sides: Map<i32, Side>) needs { std.sys.Net, std.sys.Poll } {
+pub fn drop_side(fd: i32, mut poll: std.sys.Poller, mut sides: Map<i32, Side>) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
     if sides.shift_remove(fd) is .None { return }
     let gone = try std.sys.Poll.deregister(mut poll, fd)
     if gone is .Err(_) {}
@@ -58,7 +58,7 @@ pub fn drop_side(fd: i32, mut poll: std.sys.Poller, mut sides: Map<i32, Side>) n
 }
 
 /// Ends a side and the one it is paired with.
-pub fn drop_pair(fd: i32, mut poll: std.sys.Poller, mut sides: Map<i32, Side>) needs { std.sys.Net, std.sys.Poll } {
+pub fn drop_pair(fd: i32, mut poll: std.sys.Poller, mut sides: Map<i32, Side>) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
     let peer: i32 = match sides.get_view(fd) { .Some(s) => s.peer, .None => return }
     drop_side(fd, mut poll, mut sides)
     if peer >= 0 { drop_side(peer, mut poll, mut sides) }
@@ -75,7 +75,7 @@ priv fn watch(fd: i32, mut poll: std.sys.Poller, sides: Map<i32, Side>) needs { 
 }
 
 /// Writes what waits for `fd`, as far as it goes.
-priv fn flush(fd: i32, mut sides: Map<i32, Side>) -> bool needs { std.sys.Net } {
+priv fn flush(fd: i32, mut sides: Map<i32, Side>) -> bool needs { std.os.Libc, std.sys.Net } {
     let s = sides.shift_remove(fd) ?? return false
     let f = std.os.from_raw(fd)
     let alive = true
@@ -93,7 +93,7 @@ priv fn flush(fd: i32, mut sides: Map<i32, Side>) -> bool needs { std.sys.Net } 
 
 /// Reads what `fd` has into what waits for its peer, or for nobody yet.
 /// False when the socket is broken.
-pub fn take(fd: i32, mut into: std.bytes.Bytes) -> (bool, bool) needs { std.sys.Net } {
+pub fn take(fd: i32, mut into: std.bytes.Bytes) -> (bool, bool) needs { std.os.Libc, std.sys.Net } {
     let f = std.os.from_raw(fd)
     let got = try std.sys.Net.recv_upto(f, mut into, 65536)
     let _ = std.os.into_raw(move f)
@@ -104,7 +104,7 @@ pub fn take(fd: i32, mut into: std.bytes.Bytes) -> (bool, bool) needs { std.sys.
 }
 
 /// Pairs two sides; `early` is what `a` had sent already.
-pub fn join_sides(a: i32, b: i32, early: std.bytes.Bytes, mut poll: std.sys.Poller, mut sides: Map<i32, Side>) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+pub fn join_sides(a: i32, b: i32, early: std.bytes.Bytes, mut poll: std.sys.Poller, mut sides: Map<i32, Side>) needs { std.os.Libc, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let one = sides.shift_remove(a) ?? return
     one.peer = b
     sides.insert(a, move one)
@@ -117,7 +117,7 @@ pub fn join_sides(a: i32, b: i32, early: std.bytes.Bytes, mut poll: std.sys.Poll
 }
 
 /// Does all that can be done for a paired side and its peer now.
-pub fn pump(fd: i32, mut poll: std.sys.Poller, mut sides: Map<i32, Side>) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+pub fn pump(fd: i32, mut poll: std.sys.Poller, mut sides: Map<i32, Side>) needs { std.os.Libc, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let peer: i32 = match sides.get_view(fd) { .Some(s) => s.peer, .None => return }
     if peer < 0 { return }
     let ended: bool = match sides.get_view(fd) { .Some(s) => s.ended, .None => true }

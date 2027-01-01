@@ -343,7 +343,7 @@ priv fn Share.run_call(mut s: Share, mut x: Export, e: u32, proc: u32, path: str
             put_bool(mut out, true)
             // What is held counts in the length.
             let after = x.find(path) ?? return STALE
-            let reached: u64 = match s.cache.held.ends.get_view(n.disk) { .Some(end) => end.to_owned(), .None => 0 }
+            let reached: u64 = match s.cache.held.ends.get_view(n.disk) { .Some(end) => end, .None => 0 }
             after.size = std.num.max(after.size, reached)
             put_named(mut out, s, e, mut x, path, after)
             put_u32(mut out, data.len().to_u32())

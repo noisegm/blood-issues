@@ -468,6 +468,9 @@ test("ovnfs locations are fallbacks and version reports the host", (t) => {
   assert.equal(info.os, process.platform);
   assert.equal(info.arch, process.arch === "x64" ? "amd64" : process.arch);
   assert.equal(info.go, "");
+  assert.deepEqual(Object.keys(info).sort(), ["arch", "go", "os", "version"]);
+  assert.deepEqual(JSON.parse(l.ok("version", "--json")), info);
+  assert.match(l.ok("version"), /built with blood 0\.0\.30$/);
   l.ok("new", ".", "--copy", "--name", "c");
   assert.ok(existsSync(l.work));
   assert.ok(!existsSync(l.env.OVNFS_STATE));

@@ -910,7 +910,7 @@ function sided(t) {
   writeFileSync(join(l.src, "._a"), DOUBLE);
   l.git("add", "-A");
   l.git("commit", "-qm", "its own ._ file");
-  l.ok("new", ".", "--name", "c");
+  l.ok("new", ".", "--name", "c", "--lazy");
   assert.match(mountTable(), new RegExp(` on ${l.work} `));
   return l;
 }

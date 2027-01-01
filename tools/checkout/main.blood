@@ -87,8 +87,8 @@ priv fn run(c: Cli) -> u8 needs { Disk, std.sys.Stdio, std.sys.Signals, std.sys.
         if c.json {
             let os = std.text.lower(run_for(["uname", "-s"]) ?? "unknown")
             let arch = match (run_for(["uname", "-m"]) ?? "unknown") { "x86_64" => "amd64", "aarch64" => "arm64", other => other.clone() }
-            say("{\"version\":\"$VERSION\",\"go\":\"\",\"os\":${std.json.encode(os)},\"arch\":${std.json.encode(arch)},\"toolchain\":\"blood 0.0.23\"}")?
-        } else { say("checkout $VERSION, built with blood 0.0.23")? }
+            say("{\"version\":\"$VERSION\",\"go\":\"\",\"os\":${std.json.encode(os)},\"arch\":${std.json.encode(arch)}}")?
+        } else { say("checkout $VERSION, built with blood 0.0.30")? }
         return 0
     }
     let color = colored(c.color)?

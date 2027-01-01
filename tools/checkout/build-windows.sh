@@ -4,7 +4,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here"
-export BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-0.0.23}"
+export BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-0.0.30}"
 # Explicit WSL bundle. A direct cross-build must still fail if unsupported.
 if [[ ${1:-} == --wsl ]]; then
   if [[ $# != 2 || $(uname -sm) != "Linux x86_64" ]]; then

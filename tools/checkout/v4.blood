@@ -219,7 +219,7 @@ priv fn Share.put_fh(mut s: Share, mut c: Compound, mut a: Xdr) -> u32 fails { G
 priv fn Share.walk(mut s: Share, p: Places, what: str, ticket: str, conn: u64) -> Option<u32> needs { Disk, std.sys.Stdio } {
     let path = "$what/$ticket"
     if s.v4.walked.get_view(path) is .Some(held) {
-        let both = held.to_owned()
+        let both = held
         if both / 4294967296 == conn { return .Some((both % 4294967296).to_u32()) }
         return .None
     }
@@ -258,7 +258,7 @@ pub fn Share.keep_export(mut s: Share, move x: Export, said: str) -> u32 needs {
 /// own.
 priv fn V4.shared(v: V4, e: u32) -> bool {
     for key in v.walked.keys_view().to_vec() {
-        if v.walked.get_view(key) is .Some(held) && (held.to_owned() % 4294967296).to_u32() == e { return true }
+        if v.walked.get_view(key) is .Some(held) && (held % 4294967296).to_u32() == e { return true }
     }
     false
 }

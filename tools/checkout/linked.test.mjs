@@ -73,6 +73,7 @@ test("send leaves a checkout that reads from here, only what was sent, while it 
   // Whoever holds the socket there still gets only this checkout's files.
   const dir = l.far("far", ".checkout-link");
   const socket = join(dir, readdirSync(dir)[0]);
+  assert.ok(Buffer.byteLength(socket) <= 103, socket);
   const answer = await new Promise((done, failed) => {
     let heard = "";
     const s = connect(socket, () => s.write("other\n"));

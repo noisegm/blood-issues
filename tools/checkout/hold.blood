@@ -37,7 +37,7 @@ pub fn Unwritten.keep(mut h: Unwritten, disk: str, at: u64, data: [u8]) -> bool 
     let pieces = h.files.shift_remove(disk) ?? Vec.new<Piece>()
     pieces.push(Piece { at, data: data.to_vec() })
     h.files.insert(disk.clone(), pieces)
-    let reached: u64 = match h.ends.get_view(disk) { .Some(e) => e.to_owned(), .None => 0 }
+    let reached: u64 = match h.ends.get_view(disk) { .Some(e) => e, .None => 0 }
     let end = std.num.max(reached, at + data.len())
     h.ends.insert(disk.clone(), end)
     h.bytes += data.len()

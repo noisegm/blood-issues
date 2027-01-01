@@ -175,7 +175,10 @@ priv fn Places.send_linked(p: Places, r: Record, host: str, path: str, program: 
     // Git fetches commits, so the tree gets one.
     let commit = std.text.trim(repo.git(["-c", "user.name=checkout", "-c", "user.email=checkout@localhost", "commit-tree", shown.clone(), "-m", "sent"])?)
     repo.git(["update-ref", SENT, commit.clone()])?
-    let remote = Remote { host: host.clone(), path: path.clone(), tree: tree.clone(), sent: tree.clone(), socket: "$home/.checkout-link/${r.name}-${std.sys.Clock.wall().ns}.sock", program: program.clone() }
+    // Long checkout names used to push the forwarded socket past the Unix path limit.
+    let socket = "$home/.checkout-link/${random_name()?}.sock"
+    if socket.len() > 103 { return false }
+    let remote = Remote { host: host.clone(), path: path.clone(), tree: tree.clone(), sent: tree.clone(), socket, program: program.clone() }
     // Saved before the link starts, which stops when it is not wanted.
     let record = r.clone()
     record.remotes.push(remote.clone())

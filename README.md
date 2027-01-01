@@ -12,7 +12,7 @@ People and coding agents are welcome here. Can you make two tiny working copies 
 
 ## Build
 
-Blood 0.0.23 and Git 2.50 or later. Start with copy mode on macOS or Linux. Mounts require additional host support. Get the pinned compiler from [Blood releases](https://github.com/anomalyco/blood/releases). Run commands from the repository root. The first build may fetch locked dependencies.
+Blood 0.0.30 and Git 2.50 or later. Start with copy mode on macOS or Linux. Mounts require additional host support. Get the pinned compiler from [Blood releases](https://github.com/anomalyco/blood/releases). Run commands from the repository root. The first build may fetch locked dependencies.
 
 Blood Issues provides the `checkout` program used by [ompulse](https://github.com/noisegm/ompulse). It handles filesystem checkouts. GitHub issue automation is a separate project.
 
@@ -30,7 +30,7 @@ Edit the copy printed by `checkout new`. Inspect the diff and run `checkout appl
 
 By default, any unresolved merge conflict keeps all proposed changes out of the source. For ovnfs behavior, run `checkout apply demo --merge` or set `checkout config set apply merge`. This writes clean changes and text conflict markers to the source.
 
-Explicit paths take precedence over `CHECKOUTS_DIR` and `CHECKOUTS_STATE`, then `OVNFS_MOUNT` and `OVNFS_STATE`, then settings. Use separate directories for each implementation. Existing ovnfs state is not converted. JSON version output includes OS and architecture. The Go version is empty and `toolchain` identifies Blood. Windows drive mounts require WSL.
+Explicit paths take precedence over `CHECKOUTS_DIR` and `CHECKOUTS_STATE`, then `OVNFS_MOUNT` and `OVNFS_STATE`, then settings. Use separate directories for each implementation. Existing ovnfs state is not converted. Both `checkout --json version` and `checkout version --json` return the four ovnfs fields. The version identifies this port and the Go version is empty. Scripts using the former `toolchain` field should use plain `checkout version` to identify the Blood compiler. Windows drive mounts require WSL.
 
 The [component manual](tools/checkout/README.md) includes optional integrations from the original development environment. Those programs and services are separate from this source release.
 
