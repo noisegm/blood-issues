@@ -45,7 +45,7 @@ pub fn Places.answer(p: Places, host: str, script: str) -> str needs { Disk } fa
 priv struct Theirs { checkouts: Vec<Listed> }
 
 priv fn Places.there_now(p: Places, host: str, program: str) -> Vec<Listed> needs { Disk } fails { Refused, std.sys.IoError } {
-    let found = try std.json.decode<Theirs>(p.answer(host, "${quote(program)} --json ls")?)
+    let found = try std.json.decode<Theirs>(p.answer(host, "CHECKOUTS_JSON=native ${quote(program)} --json ls")?)
     match found { .Ok(t) => t.checkouts.clone(), .Err(_) => fail Refused { why: "$host did not answer as `checkout` does" } }
 }
 

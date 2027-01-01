@@ -25,7 +25,7 @@ pub fn stamp(ns: i64) -> str {
 pub fn Places.based_on(p: Places, given: str) -> Held needs { Disk } fails { Refused, std.sys.IoError } {
     let all = p.records()?
     for h in all { if h.open && h.record.name == given { if h.record.origin.is_empty() { fail Refused { why: "$given was opened by an older version, which did not keep what it started from", exit: 1 } }; return h.clone() } }
-    for h in all { if h.record.origin == given { return h.clone() } }
+    for h in all { if h.record.origin == given || h.record.base_id() == given { return h.clone() } }
     fail Refused { why: "no checkout $given", exit: 1 }
 }
 
@@ -137,13 +137,13 @@ pub fn stale_delay() -> i64 needs { Disk } fails { Refused } {
 }
 
 /// Marks a checkout whose folder now holds all it has. Gives when it goes.
-pub fn Places.mark_stale(p: Places, name: str, applied: str) -> Option<i64> needs { Disk } fails { Refused } {
+pub fn Places.mark_stale(p: Places, name: str, applied: str, checked: Option<str>) -> Option<i64> needs { Disk } fails { Refused } {
     let after = stale_delay()?
     if after == 0 { return .None }
     let r = p.record(name)?
     // Check and remember the same commit. A later edit must invalidate the
     // purge mark, so keep the exact tree considered by apply when available.
-    let head = p.commits(r)?
+    let head = match checked { .Some(id) => id.clone(), .None => p.commits(r)? }
     if !p.only_here_at(r, head)?.is_empty() || !p.nested_work(r)?.is_empty() { return .None }
     let tree = if applied.is_empty() { p.snapshot(r)? } else { applied.clone() }
     r.stale = .Some(Stale { at: std.sys.Clock.wall().ns, tree, head })

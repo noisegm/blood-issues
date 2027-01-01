@@ -116,7 +116,9 @@ pub fn Places.open_either(p: Places, w: Wish, copy: bool) -> Opened needs { Disk
     let tracked = !copy && !w.lazy && (w.from.is_some() || kind_of(std.path.join(w.dir, ".git")) is .Some(_) || (kind_of(w.dir) is .Some(_) && ask(w.dir, ["rev-parse", "--git-dir"])?.is_some()))
     let lazy = w.lazy
     let asked = w.clone()
-    asked.lazy = lazy || (tracked && !copy && !prefers_copy(w.dir)?)
+    let no_ignored = false
+    asked.lazy = lazy || (tracked && !copy && !prefers_copy(w.dir, mut no_ignored)?)
+    asked.no_ignored = no_ignored
     // In a network-confined agent a local mount server cannot bind.
     // Detect that before preparing a mount and waiting for its timeout.
     if asked.lazy && !lazy && std.sys.Env.var("AGENT_INSIDE") == .Some("1") && p.status().is_none() {
@@ -218,6 +220,8 @@ pub fn prepare(store: str, objects: str, ignored: str) needs { Disk } fails { Re
 }
 
 pub struct Wish {
+    /// Mode selection already checked for ignored paths in this folder.
+    pub no_ignored: bool = false
     pub dir: str
     pub name: Option<str>
     /// Start from this revision; empty for the files as they are.
@@ -340,7 +344,8 @@ pub fn Places.open(p: Places, w: Wish) -> Opened needs { Disk } fails { Refused,
     } catch {
         Refused { why, exit } => {
             // Leave nothing half made behind.
-            let _ = try std.sys.Fs.remove_tree(record.path)
+            if kind_of(record.path) is .Some(.Symlink) { let _ = try std.sys.Fs.remove(record.path) }
+            else if !(is_mounted(record.path)?) { let _ = try std.sys.Fs.remove_tree(record.path) }
             let _ = try std.sys.Fs.remove_tree(own)
             fail Refused { why, exit }
         },
@@ -458,7 +463,6 @@ priv fn Places.fill(p: Places, r: Record, w: Wish, dirs: Vec<str>, origin: Optio
     let at = record.path.clone()
     record.lazy = w.lazy
     if w.lazy {
-        folder(at)?
         record.path = p.upper(record.name)
     }
     let ours = p.repo(record)
@@ -516,8 +520,16 @@ priv fn Places.fill(p: Places, r: Record, w: Wish, dirs: Vec<str>, origin: Optio
     let indexed = w.lazy && tracked && !index.is_empty() && w.rev.is_empty() && origin is .None &&
         w.with.is_empty() && w.take.is_empty() &&
         p.tracked_only(record.source)?
+    let reuse_listing = false
+    let skip_ignored = false
     if !indexed && tracked && w.rev.is_empty() && origin is .None {
         let seen = found_rules(record.source, mut known)?
+        // With no untracked files, the rule scan already enumerated the
+        // complete copy. A lazy add or private exclusions can change the list.
+        reuse_listing = !w.lazy && seen.2 && !index.is_empty()
+        // When every visible file is tracked, additional private excludes
+        // cannot turn any untracked path into an ignored one.
+        skip_ignored = reuse_listing && w.no_ignored && w.base.is_empty() && w.from.is_none()
         let rules = seen.0.clone()
         for r in record.rules { rules.push(r.clone()) }
         record.rules = rules
@@ -594,7 +606,10 @@ priv fn Places.fill(p: Places, r: Record, w: Wish, dirs: Vec<str>, origin: Optio
         // What Git tracks, as the folder's own index says: ours takes in the rest.
         // Only what changed since the source's index was written gets read.
         if w.lazy { from.git(["add", "-A"])? }
-        for path in items(from.git(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate"])?) {
+        let listing = if reuse_listing { known.keys_view().to_vec() } else {
+            items(from.git(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate"])?)
+        }
+        for path in listing {
             let kind = kind_of(std.path.join(record.source, path)) ?? continue
             let class = if known.contains(path) { tracked_class(record.rules, path, kind is .Dir) } else { class_of(record.rules, path, kind is .Dir) }
             if class == "hidden" {
@@ -624,7 +639,7 @@ priv fn Places.fill(p: Places, r: Record, w: Wish, dirs: Vec<str>, origin: Optio
         clone_with(w.how, [ (std.path.join(record.source, path), std.path.join(record.path, path)) for path in wanted ])?
         // A snapshot holds secrets and environments too. Out goes all that is
         // ignored, in a folder without Git as well; `bring` returns what may come.
-        if whole {
+        if whole && !skip_ignored {
             for path in items(from.git(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"])?) {
                 let held = std.path.join(record.path, path)
                 if kind_of(held) is .Some(.Dir) { drop_tree(held)? } else if kind_of(held) is .Some(_) { drop_file(held)? }
@@ -657,7 +672,7 @@ priv fn Places.fill(p: Places, r: Record, w: Wish, dirs: Vec<str>, origin: Optio
         if !kept.is_empty() { ours.feed(["checkout-index", "-f", "-z", "--stdin"], kept)? }
     }
 
-    let brought = if indexed { Brought { count: 0, live: [], borrowed: [] } } else { p.bring(record, from, w, mut made)? }
+    let brought = if indexed { Brought { count: 0, live: [], borrowed: [] } } else { p.bring(record, from, w, skip_ignored, mut made)? }
     let caches = brought.count
     if !brought.live.is_empty() {
         // A link is not a folder to git, so `name/` patterns do not cover it.

@@ -79,6 +79,7 @@ pub fn Places.counted(p: Places, r: Record, now: str, changes: Vec<Change>) -> V
 }
 
 pub struct DiffAsked {
+    pub from: str
     pub patch: bool
     pub binary: bool
     pub stat: bool
@@ -100,6 +101,15 @@ pub fn Places.diff(p: Places, r: Record, a: DiffAsked, json: bool, color: bool) 
     }
     let patch = a.patch || a.binary
     let counted: Vec<Counted> = if a.stat { p.counted(r, done.0, changes)? } else { [] }
+    if json && !a.stat && std.sys.Env.var("CHECKOUTS_JSON") != .Some("native") {
+        let reply = "{\"from\":${std.json.encode(a.from)},\"changes\":${std.json.encode(named(changes))}"
+        if patch && !changes.is_empty() {
+            let text = p.json_patch(r, done.0, changes, a.binary)?
+            if !text.is_empty() { reply.push(",\"patch\":${std.json.encode(text)}") }
+        }
+        say("$reply}")?
+        return
+    }
     if json && !patch {
         say(std.json.encode(DiffReply { changes: named(changes), stat: counted, kept_in_checkout: done.2 }))?
         return
@@ -115,7 +125,15 @@ pub fn Places.diff(p: Places, r: Record, a: DiffAsked, json: bool, color: bool) 
             deleted += counted[k].deleted
         }
         std.sys.Stdio.eprintln("${changes.len()} path(s) changed, +$added -$deleted")
-    } else if !patch { for c in changes { say("${mark(color, c.kind)}\t${c.path}")? } }
-    if patch && !changes.is_empty() { p.patch(r, done.0, changes, a.binary, color)? }
+    } else if !patch || (wire_mode() && !a.binary) { for c in changes { say("${mark(color, c.kind)}\t${c.path}")? } }
+    if patch && !changes.is_empty() {
+        if wire_mode() && !a.binary && !color {
+            let text = p.json_patch(r, done.0, changes, false)?
+            // The captured command stream decodes UTF-8. Pass through the
+            // original bytes if decoding would have replaced any of them.
+            if text.contains("\u{FFFD}") { p.patch(r, done.0, changes, false, false)? }
+            else { say(text)? }
+        } else { p.patch(r, done.0, changes, a.binary, color)? }
+    }
     if done.2 > 0 { std.sys.Stdio.eprintln("${done.2} changed in .beads, which stay in the checkout") }
 }

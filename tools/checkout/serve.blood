@@ -157,7 +157,7 @@ priv fn Share.mount_request(mut s: Share, p: Places, path: str, mut out: std.byt
 }
 
 @derive(std.Json)
-pub struct Status { pub port: u16, pub pid: u64, pub exports: Vec<str>, pub cached: u64, pub limit: u64, pub listen: str, pub allow: str }
+pub struct Status { pub held: u64 = 0, pub write_limit: u64 = 0, pub port: u16, pub pid: u64, pub exports: Vec<str>, pub cached: u64, pub limit: u64, pub listen: str, pub allow: str }
 
 /// `--listen` and `--allow`, as an address and those that may come to it.
 pub fn listen_at(listen: str, allow: str) -> (std.sys.SocketAddr, Vec<u32>) fails { Refused } {
@@ -179,7 +179,7 @@ priv fn Share.command(mut s: Share, mut devices: Map<i32, Fused>, line: str, por
         let names: Vec<str> = []
         for id in s.exports.keys_view() { if s.exports.get_view(id) is .Some(x) { names.push(x.name.clone()) } }
         for fd in devices.keys_view() { if devices.get_view(fd) is .Some(f) { names.push(f.x.name.clone()) } }
-        return (std.json.encode(Status { port, pid: Mac.getpid().to_i64().to_u64(), exports: names, cached: s.cache.bytes, limit: s.cache.limit, listen: listen.clone(), allow: allow.clone() }), true)
+        return (std.json.encode(Status { held: s.cache.held.bytes, write_limit: s.cache.held.limit, port, pid: Mac.getpid().to_i64().to_u64(), exports: names, cached: s.cache.bytes, limit: s.cache.limit, listen: listen.clone(), allow: allow.clone() }), true)
     }
     // Commands that read a checkout's folder ask for what is held first, and
     // nothing stays held past a change to the server. Asking how it is changes

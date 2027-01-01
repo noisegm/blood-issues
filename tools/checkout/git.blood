@@ -98,11 +98,15 @@ pub fn items(text: str) -> Vec<str> { [part.clone() for part in std.text.split(t
 
 /// Puts the folder as it is now in the store, and gives the id of its tree.
 pub fn Repo.snapshot(r: Repo) -> str needs { Disk } fails { Refused } {
-    r.git(["add", "-A"])?
+    // Unlike the cloned source index, reviews must detect same-size edits
+    // made in the same second or with the modification time restored.
+    r.git(["-c", "core.checkStat=default", "-c", "core.trustctime=true", "add", "-A"])?
     std.text.trim(r.git(["write-tree"])?)
 }
 
+@derive(std.Json)
 pub struct Change {
+    pub previous: str
     /// A, M, D or T, as git names them.
     pub kind: str
     pub path: str
@@ -120,7 +124,7 @@ pub fn Repo.changes(r: Repo, from: str, to: str) -> Vec<Change> needs { Disk } f
         // `:100644 100755 <blob> <blob> M`, then the path.
         let f = std.text.split(parts[at], " ")
         if f.len() != 5 { fail Refused { why: "git diff-tree gave an answer this program does not understand" } }
-        out.push(Change { kind: f[4].clone(), path: parts[at + 1].clone(), before: std.text.trim_matches(f[0], ":"), after: f[1].clone(), blob: f[3].clone() })
+        out.push(Change { previous: f[2].clone(), kind: f[4].clone(), path: parts[at + 1].clone(), before: std.text.trim_matches(f[0], ":"), after: f[1].clone(), blob: f[3].clone() })
         at += 2
     }
     out

@@ -124,7 +124,7 @@ test("start and restart name the socket, and rm and drop answer as JSON", (t) =>
     assert.equal(said.socket, JSON.parse(l.ok("--json", "serve", "status")).socket);
     assert.ok(said.socket);
   }
-  assert.equal(l.ok("snap", "c"), "1");
+  assert.equal(l.ok("snap", "c"), "s1");
   assert.deepEqual(JSON.parse(l.ok("--json", "rm", "c")), {});
   assert.deepEqual(JSON.parse(l.ok("--json", "drop", "1")), {});
 });

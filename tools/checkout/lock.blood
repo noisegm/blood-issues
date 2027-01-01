@@ -113,7 +113,15 @@ pub fn lock_of(dir: str, given: Vec<Rule>) -> str needs { Disk } fails { Refused
     let mine = std.path.join(home, ".o2/ovnfs.yml")
     let project = std.path.join(dir, ".o2/ovnfs.yml")
     let own = std.path.join(dir, ".checkout-rules")
-    let rules: Vec<str> = [go_rule(r.class, "flag", r.pattern) for r in given if r.from == "--rule"]
+    // rules_of stores flags in reverse for last-match evaluation. The
+    // manifest serializes them in their original command-line order.
+    let rules: Vec<str> = []
+    let k = given.len()
+    while k > 0 {
+        k -= 1
+        let r = given[k]
+        if r.from == "--rule" { rules.push(go_rule(r.class, "flag", r.pattern)) }
+    }
     let from_project = if kind_of(own) is .Some(_) { rules_in(own, ".checkout-rules", false)? } else { rules_in(project, ".o2/ovnfs.yml", true)? }
     for r in from_project { rules.push(r.clone()) }
     for r in rules_in(mine, "~/.o2/ovnfs.yml", true)? { rules.push(r.clone()) }

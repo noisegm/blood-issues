@@ -45,7 +45,7 @@ test("new inside a mounted checkout forks it, from its top, a folder below and a
   for (const [i, [cwd, words]] of asks.entries()) {
     const got = l.from(cwd, ...words, "--name", `fork${i}`);
     assert.equal(got.status, 0, `${got.signal ?? ""} ${got.stderr}`);
-    assert.match(got.stdout, new RegExp(`fork${i} {2}<- {2}c`));
+    assert.equal(got.stdout.trimEnd(), join(l.root, "work", "fork" + i));
     assert.equal(l.of(`fork${i}`, "a"), "changed in c\n");
     assert.equal(l.of("other", "a"), "hello\n", "another checkout goes on answering");
   }

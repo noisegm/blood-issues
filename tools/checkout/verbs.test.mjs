@@ -14,11 +14,11 @@ test("snap --wait, diff CHECKOUT SNAPSHOT, and fork --name -m", (t) => {
   const l = lab(t, { a: "one\n" });
   l.ok("new", ".", "--name", "c", "--copy");
   writeFileSync(join(l.work, "a"), "two\n");
-  assert.equal(l.ok("snap", "c", "--wait"), "1");
+  assert.equal(l.ok("snap", "c", "--wait"), "s1");
   writeFileSync(join(l.work, "b"), "new\n");
   assert.equal(l.ok("diff", "c", "1"), l.ok("diff", "c", "--since", "1"));
   assert.doesNotMatch(l.ok("diff", "c", "1"), /\ba$/m);
-  assert.match(l.ok("fork", "c", "--name", "d", "-m", "before trying"), /^d  <-  c/);
+  assert.equal(l.ok("fork", "c", "--name", "d", "-m", "before trying"), join(l.root, "work", "d"));
   assert.match(l.ok("ls", "c"), /before trying/);
   assert.equal(readFileSync(join(l.work, "../d/b"), "utf8"), "new\n");
 });
@@ -45,6 +45,7 @@ test("plan splits what the upstream has, and says what the caches go by", (t) =>
   });
   l.put("node_modules/m/i.js", "m");
   l.put("dist/out", "o");
+  l.env.CHECKOUTS_JSON = "native";
   const plan = () => JSON.parse(l.ok("--json", "plan"));
   const alone = plan();
   assert.equal(alone.upstream, null);
@@ -137,7 +138,7 @@ test("ctl answers the admin requests of ovnfs, one by one", (t) => {
 
   assert.equal(ask("new", { dir: ".", name: "c", take: [] }).checkout.name, "c");
   writeFileSync(file("c", "d/a"), "two\n");
-  assert.equal(ask("snap", { checkout: "c", label: "first", wait: true }).id, 1);
+  assert.equal(ask("snap", { checkout: "c", label: "first", wait: true }).snapshot.id, "s1");
   assert.equal(ask("fork", { checkout: "c", name: "f" }).checkout.name, "f");
   assert.equal(ask("diff", { checkout: "c" }).changes[0].path, "d/a");
   assert.match(ask("diff", { checkout: "c", patch: true }).patch, /^\+two$/m);
@@ -150,7 +151,8 @@ test("ctl answers the admin requests of ovnfs, one by one", (t) => {
   assert.ok(ask("plan", { checkout: "c", on: "peer" }).lock);
   assert.equal(ask("grep", { checkout: "c", pattern: "two" }).matches[0].path, "d/a");
   assert.match(JSON.stringify(ask("glob", { dir: ".", pattern: "d/*", type: "file" })), /d\/a/);
-  assert.equal(ask("apply", { checkout: "c", dry_run: true }).dry_run, true);
+  assert.equal(ask("apply", { checkout: "c", dry_run: true }).snapshot.id, "");
+  assert.equal(l.has("d/a"), "one\n");
   assert.equal(ask("apply", { checkout: "c", atomic: true }).applied[0].path, "d/a");
   assert.equal(l.has("d/a"), "two\n");
   assert.equal(

@@ -1,0 +1,246 @@
+namespace checkout
+
+/// Keep the original command output available to scripts and peer checkouts.
+pub fn wire_mode() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("CHECKOUTS_JSON") != .Some("native")
+}
+
+pub fn snapshot_number(text: str) -> Option<u64> {
+    let digits = if text.starts_with("s") { text[1..text.len()].clone() } else { text.clone() }
+    let n: Option<u64> = try std.num.parse_u64(digits)
+    if n == .Some(0) { return .None }
+    n
+}
+
+pub fn snapshot_option(arg: Option<str>) -> Option<u64> fails { Refused } {
+    let .Some(text) = arg else { return .None }
+    .Some(snapshot_number(text) ?? fail Refused { why: "invalid snapshot $text", exit: 1 })
+}
+
+pub fn Record.base_id(r: Record) -> str {
+    if r.origin.is_empty() { return "" }
+    let digest = std.crypto.sha256(std.bytes.of_str("${r.source}\0${r.origin}"))
+    "b_${hex(digest[0..6])}"
+}
+
+pub fn Record.tip_id(r: Record) -> u64 {
+    if r.snaps.is_empty() { return r.from_snap }
+    std.num.max(r.snaps[r.snaps.len() - 1].id, r.from_snap)
+}
+
+pub fn Snap.wire(s: Snap, owner: str, show_tree: bool) -> str {
+    let name = if s.owner.is_empty() { owner.clone() } else { s.owner.clone() }
+    let out = "{\"id\":\"s${s.id}\",\"checkout\":${std.json.encode(name)}"
+    if s.parent != 0 { out.push(",\"parent\":\"s${s.parent}\"") }
+    if !s.label.is_empty() { out.push(",\"label\":${std.json.encode(s.label)}") }
+    out.push(",\"created\":${std.json.encode(s.created)}")
+    if show_tree && !s.tree.is_empty() { out.push(",\"tree\":${std.json.encode(s.tree)}") }
+    "$out}"
+}
+
+pub fn Record.wire(r: Record, dirty: bool, touched: str) -> str {
+    let out = "{\"name\":${std.json.encode(r.name)},\"path\":${std.json.encode(r.path)},\"source\":${std.json.encode(r.source)},\"base\":${std.json.encode(r.base_id())}"
+    if r.from_snap != 0 { out.push(",\"parent\":\"s${r.from_snap}\"") }
+    let git = !r.start.is_empty()
+    out.push(",\"git\":$git")
+    out.push(",\"dirty\":$dirty,\"created\":${std.json.encode(r.created)},\"touched\":${std.json.encode(touched)}")
+    "$out}"
+}
+
+pub fn seconds_json(ns: i64) -> str {
+    if ns <= 0 { return "0" }
+    let frac = "${1000000000 + ns % 1000000000}"
+    "${ns / 1000000000}.${frac[1..10]}"
+}
+
+/// Compute the JSON-only counters from the immutable capture. Never read
+/// file contents through a user's mount just to format a response.
+pub fn Places.open_json(p: Places, made: Opened, started: i64, capture: bool) -> str needs { Disk } fails { Refused } {
+    let r = made.record
+    let out = "{\"checkout\":${r.wire(false, r.created)}"
+    if capture {
+        let repo = Repo { store: p.store(r.name), tree: r.source.clone() }
+        let changed: Map<str, bool> = Map.new()
+        let repos: Vec<str> = []
+        if !r.start.is_empty() {
+            repos.push("")
+            for c in repo.changes(r.start, r.origin)? { changed.insert(c.path.clone(), true) }
+        }
+        let files: u64 = 0
+        let bytes: u64 = 0
+        let hashed: u64 = 0
+        let hashed_bytes: u64 = 0
+        let local: u64 = 0
+        let hidden = made.left_out.len()
+        let cache: u64 = 0
+        for row in items(repo.git(["ls-tree", "-r", "-z", "-l", r.origin.clone()])?) {
+            let header = std.text.split(row, "\t")[0].clone()
+            let fields = [s.clone() for s in std.text.split(header, " ") if !s.is_empty()]
+            if fields.len() != 4 || fields[1] != "blob" { continue }
+            let path = row[header.len() + 1..row.len()].clone()
+            if tracked_class(r.rules, path, false) == "local" { local += 1; continue }
+            let size: Option<u64> = try std.num.parse_u64(fields[3])
+            let n = size ?? 0
+            files += 1
+            bytes += n
+            if r.start.is_empty() || changed.contains(path) { hashed += 1; hashed_bytes += n }
+        }
+        for nested in r.nested {
+            repos.push(nested.path.clone())
+            local += 1
+            let dir = std.path.join(r.source, nested.path)
+            for path in files_of(dir, "")? {
+                if (try std.sys.Fs.lstat(std.path.join(dir, path))) is .Ok(st) && !(st.kind is .Dir) {
+                    files += 1
+                    bytes += st.len
+                }
+            }
+        }
+        if !r.start.is_empty() {
+            for path in items(ask(r.source, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"])? ?? "") {
+                let dir = path.ends_with("/")
+                let class = class_of(r.rules, std.text.trim_matches(path, "/"), dir)
+                if class == "hidden" && !is_secret(path) { hidden += 1 }
+                else if dir && class != "local" { cache += 1 }
+                else { local += 1 }
+            }
+        }
+        repos.sort()
+        let roots = if repos.is_empty() { "null" } else { std.json.encode(repos) }
+        out.push(",\"capture\":{\"root\":${std.json.encode(r.source)},\"files\":$files,\"bytes\":$bytes,\"hashed\":$hashed,\"hashed_bytes\":$hashed_bytes,\"cache\":$cache,\"local\":$local,\"hidden\":$hidden,\"repos\":$roots,\"seconds\":${seconds_json(now_ns() - started)}}")
+    }
+    "$out,\"warnings\":[]}"
+}
+
+pub fn Places.wire_list(p: Places, dir: Option<str>, idle: Option<str>, no_diff: bool, json: bool, color: bool) -> str needs { Disk } fails { Refused, std.sys.IoError } {
+    let all = p.records()?
+    // OVNFS "ls NAME --json" returns the full inventory. Explicit folder
+    // filters, --idle and --no-diff remain available for Blood workflows.
+    let folder: Option<str> = .None
+    if dir is .Some(d) && (!is_name(d) || kind_of(d) is .Some(.Dir)) { folder = .Some(d.clone()) }
+    let f = filter_of(folder, idle, no_diff)?
+    let rows: Map<str, Vec<str>> = Map.new()
+    let live: Map<str, str> = Map.new()
+    let held: Map<u64, str> = Map.new()
+    for h in all {
+        let r = h.record
+        if !f.source.is_empty() && r.source != f.source { continue }
+        if h.open {
+            let touched = p.touched(r)?
+            if f.idle is .Some(span) && now_ns() - touched < span { continue }
+            let done = p.work_done(r)?
+            if no_diff && !done.1.is_empty() { continue }
+            let dirty = !done.1.is_empty()
+            let tip = r.tip_id()
+            if tip != 0 {
+                for s in r.snaps { if s.id == tip { dirty = done.0 != s.tree } }
+                if r.from_snap == tip && r.snaps.is_empty() {
+                    for parent in all { for s in parent.record.snaps { if s.id == tip { dirty = done.0 != s.tree } } }
+                }
+            }
+            if !json {
+                let count = [s.id for s in r.snaps if s.owner.is_empty() || s.owner == r.name].len()
+                rows.insert(r.name.clone(), [r.name.clone(), r.source.clone(), "$count", if dirty { "yes" } else { "no" }, local_minute(touched), r.path.clone()])
+            }
+            live.insert(r.name.clone(), r.wire(dirty, stamp(touched)))
+        }
+        for snap in r.snaps {
+            held.insert(snap.id, snap.wire(r.name, true))
+        }
+    }
+    let names = live.keys_view().to_vec()
+    let ids = held.keys_view().to_vec()
+    names.sort()
+    ids.sort()
+    if !json {
+        let lines: Vec<Vec<str>> = [["CHECKOUT", "SOURCE", "SNAPS", "CHANGED", "TOUCHED", "PATH"]]
+        for name in names { lines.push(rows.get(name) ?? continue) }
+        return display_rows(lines, color)
+    }
+    let checkouts: Vec<str> = []
+    let snaps: Vec<str> = []
+    for n in names { if live.get_view(n) is .Some(row) { checkouts.push("$row") } }
+    for id in ids { if held.get_view(id) is .Some(row) { snaps.push("$row") } }
+    "{\"checkouts\":[${std.text.join(checkouts, ",")}],\"snapshots\":[${std.text.join(snaps, ",")}]}"
+}
+
+pub fn Outcome.wire(o: Outcome, r: Record) -> str {
+    let snapshot = match o.saved {
+        .Some(s) => s.wire(r.name, true),
+        .None => "{\"id\":\"\",\"checkout\":\"\",\"created\":\"0001-01-01T00:00:00Z\"}",
+    }
+    let wrote = [c.clone() for c in o.written if !o.merged.contains(c.path) && !o.marked.contains(c.path)]
+    let conflicts: Vec<str> = []
+    for path in o.marked { conflicts.push("{\"path\":${std.json.encode(path)},\"reason\":\"changed on both sides\",\"markers\":true}") }
+    for path in o.clashing { conflicts.push("{\"path\":${std.json.encode(path)},\"reason\":\"changed on both sides\"}") }
+    "{\"snapshot\":$snapshot,\"source\":${std.json.encode(r.source)},\"applied\":${std.json.encode(named(wrote))},\"merged\":${std.json.encode(o.merged)},\"conflicts\":[${std.text.join(conflicts, ",")}]}"
+}
+
+pub fn Places.wire_status(p: Places, s: Status, protocol: str, json: bool = true) -> str needs { Disk } fails { Refused, std.sys.IoError } {
+    let checkouts: u64 = 0
+    let bases: Map<str, bool> = Map.new()
+    let layers: Map<str, bool> = Map.new()
+    let snaps: Map<u64, bool> = Map.new()
+    for h in p.records()? {
+        if h.open { checkouts += 1 }
+        bases.insert(h.record.base_id(), true)
+        for snap in h.record.snaps {
+            snaps.insert(snap.id, true)
+            if snap.tree != h.record.origin { layers.insert(snap.tree.clone(), true) }
+        }
+    }
+    let started = modified(std.path.join(p.serve_dir(), "pid")) ?? now_ns()
+    let proto = if protocol.is_empty() { "nfs" } else { protocol.clone() }
+    if !json {
+        let seconds = std.num.max(0, now_ns() - started) / 1000000000
+        let out = "pid         ${s.pid}\nuptime      ${seconds}s\nproto       $proto:${s.port}\nmount       ${p.work}\nstate       ${p.state}\nsocket      ${p.admin_socket()}"
+        out.push("\ncheckouts   $checkouts\nsnapshots   ${snaps.len()}\nbases       ${bases.len()}\nlayers      ${layers.len()}")
+        out.push("\nmemory      ${size_text(s.held)} of ${size_text(s.write_limit)}\nblob cache  ${size_text(s.cached)} of ${size_text(s.limit)}")
+        return out
+    }
+    "{\"version\":5,\"pid\":${s.pid},\"uptime_s\":${seconds_json(now_ns() - started)},\"proto\":${std.json.encode(proto)},\"port\":${s.port},\"mount\":${std.json.encode(p.work)},\"state\":${std.json.encode(p.state)},\"socket\":${std.json.encode(p.admin_socket())},\"checkouts\":$checkouts,\"snapshots\":${snaps.len()},\"bases\":${bases.len()},\"layers\":${layers.len()},\"memory\":{\"used\":${s.held},\"limit\":${s.write_limit}},\"blob_cache\":{\"used\":${s.cached},\"limit\":${s.limit}}}"
+}
+
+/// Use the OS time zone for the date of each event, including DST changes.
+priv fn local_minute(ns: i64) -> str needs { Disk } {
+    let epoch = "${ns / 1000000000}"
+    let when = if std.os.linux() { ["-d", "@$epoch"] } else { ["-r", epoch.clone()] }
+    let value = run_for(["/bin/date", when[0].clone(), when[1].clone(), "+%Y-%m-%d %H:%M"])
+    let utc = stamp(ns)
+    value ?? utc[0..16].clone().replace("T", " ")
+}
+
+priv fn display_rows(rows: Vec<Vec<str>>, color: bool) -> str {
+    if rows.len() <= 1 { return "" }
+    let widths = [word.len() for word in rows[0]]
+    for row in rows { for k in 0..row.len() { widths[k] = std.num.max(widths[k], row[k].len()) } }
+    let out: Vec<str> = []
+    for row in rows {
+        let line: str = ""
+        for k in 0..row.len() {
+            line.push(row[k])
+            if k + 1 < row.len() { for i in row[k].len()..widths[k] + 2 { line.push(" ") } }
+        }
+        out.push(if out.is_empty() { paint(color, "1", line) } else { line.clone() })
+    }
+    std.text.join(out, "\n")
+}
+
+pub fn snapshot_table(snaps: Vec<Snap>) -> str needs { Disk } {
+    let rows: Vec<Vec<str>> = [["ID", "LABEL", "CREATED", "TREE"]]
+    for s in snaps {
+        let when = try std.time.parse_rfc3339(s.created)
+        let minute = match when { .Ok(t) => local_minute(t.ns), _ => s.created.clone() }
+        let short = s.tree[0..std.num.min(12, s.tree.len())].clone()
+        rows.push(["s${s.id}", s.label.clone(), minute, short])
+    }
+    display_rows(rows, false)
+}
+
+priv fn size_text(n: u64) -> str {
+    if n < 1000 { return "$n B" }
+    let unit = if n >= 1000000000 { "GB" } else if n >= 1000000 { "MB" } else { "kB" }
+    let divisor: u64 = if n >= 1000000000 { 100000000 } else if n >= 1000000 { 100000 } else { 100 }
+    let tenths = (n + divisor / 2) / divisor
+    "${tenths / 10}.${tenths % 10} $unit"
+}

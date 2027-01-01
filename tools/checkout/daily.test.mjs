@@ -166,6 +166,7 @@ test("grep and glob take the options of ovnfs", (t) => {
 
 test("rm and drop look at what they are asked to", (t) => {
   const l = homed(t, { a: "1\n" });
+  l.env.CHECKOUTS_JSON = "native";
   l.env.PI_SESSION_ID = "s-77";
   l.ok("new", ".", "--name", "c");
   delete l.env.PI_SESSION_ID;
@@ -260,8 +261,7 @@ test("default apply keeps mixed conflicts and clean changes out of the source", 
     assert.equal(result.status, 1);
     const data = JSON.parse(result.stdout);
     assert.deepEqual(data.applied, []);
-    assert.deepEqual(data.marked, ["a"]);
-    assert.deepEqual(data.clashing, ["bin"]);
+    assert.deepEqual(data.conflicts.map(c => [c.path, c.markers ?? false]), [["a", true], ["bin", false]]);
     assert.deepEqual(l.state(), before);
     if (flags.length) assert.equal(readFileSync(join(l.work, "a"), "utf8"), "candidate\n");
   }
@@ -323,6 +323,7 @@ test("an applied checkout is removed after a while, unless it changed", (t) => {
   assert.ok(!existsSync(join(l.root, "work/done")));
   assert.ok(existsSync(join(l.root, "work/again")));
   assert.ok(existsSync(join(l.root, "work/open")));
+  l.env.CHECKOUTS_JSON = "native";
   const names = JSON.parse(l.ok("--json", "ls")).checkouts;
   assert.equal(names.find((c) => c.name === "again").purge, "");
 });
@@ -491,7 +492,7 @@ test("ovnfs merge writes clean paths and marks conflicting text", (t) => {
   assert.equal(l.has("b"), "keep\n");
   const result = l.run("--json", "apply", "c", "--merge");
   assert.equal(result.status, 1);
-  assert.deepEqual(JSON.parse(result.stdout).marked, ["a"]);
+  assert.deepEqual(JSON.parse(result.stdout).conflicts, [{ path: "a", reason: "changed on both sides", markers: true }]);
   assert.match(l.has("a"), /<<<<<<<.*[\s\S]*>>>>>>>/);
   assert.equal(l.has("b"), "changed\n");
 });

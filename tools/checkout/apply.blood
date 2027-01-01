@@ -4,13 +4,76 @@ namespace checkout
 /// is one, since an agent's copy would overwrite what others wrote meanwhile.
 priv fn is_local(r: Record, path: str) -> bool { class_of(r.rules, path, false) != "source" }
 
+/// Only the private index is authoritative. The working tree can change after
+/// review, so ask Git for tracked edits, deletions and untracked files each time.
+@derive(std.Json)
+priv struct Review {
+    checked: i64
+    index: str
+    base: str
+    tree: str
+    changes: Vec<Change>
+}
+
+priv fn index_key(repo: Repo) -> Option<str> needs { Disk } {
+    let bytes = try std.sys.Fs.read(std.path.join(repo.store, "index"))
+    let .Ok(data) = bytes else { return .None }
+    .Some(hex(std.crypto.sha256(data.view_of())[0..32]))
+}
+
+priv fn reviewed(repo: Repo, base: str, file: str) -> Option<Review> needs { Disk } fails { Refused } {
+    let .Ok(text) = try read(file) else { return .None }
+    let .Ok(last) = try std.json.decode<Review>(text) else { return .None }
+    if last.base != base || index_key(repo) != .Some(last.index.clone()) { return .None }
+    .Some(last.clone())
+}
+
+/// Git can consider equal-size edits clean when an editor restores the
+/// old mtime within the same ctime second. Check the nanosecond timestamp
+/// and force only those backdated files through Git's content filters.
+priv fn Repo.review_dirty(repo: Repo, since: i64) -> bool needs { Disk } fails { Refused } {
+    let names = repo.git(["-c", "core.checkStat=default", "-c", "core.trustctime=true", "ls-files", "-t", "-z", "--cached", "--modified", "--others", "--exclude-standard"])?
+    let refresh: Vec<str> = []
+    let dirty = false
+    for row in items(names) {
+        if !row.starts_with("H ") { dirty = true; continue }
+        let path = row[2..row.len()].clone()
+        let .Ok(st) = try std.sys.Fs.lstat(std.path.join(repo.tree, path)) else { dirty = true; continue }
+        if st.changed.ns <= since { continue }
+        dirty = true
+        if st.modified.ns < since && st.kind is .File { refresh.push(path) }
+    }
+    if !refresh.is_empty() {
+        repo.feed(["add", "--renormalize", "--pathspec-from-file=-", "--pathspec-file-nul"], refresh)?
+    }
+    dirty
+}
+
 /// What was changed in the checkout, and how many changes stay there.
 pub fn Places.work_done(p: Places, r: Record) -> (str, Vec<Change>, u64) needs { Disk } fails { Refused } {
     let repo = p.repo(r)
-    let now = p.snapshot(r)?
+    let file = std.path.join(repo.store, "review.json")
+    let copied = !r.lazy && r.nested.is_empty()
+    let prior: Option<Review> = if copied { reviewed(repo, r.base, file)? } else { .None }
+    let checked = now_ns()
+    if copied {
+        let since = match prior { .Some(last) => last.checked, .None => modified(std.path.join(repo.store, "index")) ?? 0 }
+        if repo.review_dirty(since)? { prior = .None }
+    }
+    let now = match prior { .Some(last) => last.tree.clone(), .None => p.snapshot(r)? }
+    let changes: Vec<Change> = match prior {
+        .Some(last) => last.changes.clone(),
+        .None => if now == r.base { [] } else { repo.changes(r.base, now)? },
+    }
+    if copied && prior.is_none() {
+        if index_key(repo) is .Some(index) {
+            let review = Review { checked, index, base: r.base.clone(), tree: now.clone(), changes: changes.clone() }
+            let _ = try write(file, std.json.encode(review))
+        }
+    }
     let out: Vec<Change> = []
     let local: u64 = 0
-    for c in repo.changes(r.base, now)? { if is_local(r, c.path) { local += 1 } else { out.push(c.clone()) } }
+    for c in changes { if is_local(r, c.path) { local += 1 } else { out.push(c.clone()) } }
     (now, out, local)
 }
 
@@ -25,11 +88,41 @@ pub fn Places.patch(p: Places, r: Record, now: str, changes: Vec<Change>, binary
     p.repo(r).show(args)?
 }
 
+/// OVNFS wraps the unified patch in JSON without Git's extended headers.
+pub fn Places.json_patch(p: Places, r: Record, now: str, changes: Vec<Change>, binary: bool) -> str needs { Disk } fails { Refused } {
+    let args: Vec<str> = ["-c", "core.quotePath=false", "diff-tree", "-r", "-p", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv"]
+    if binary { args.push("--binary") }
+    args.push(r.base.clone())
+    args.push(now.clone())
+    args.push("--")
+    for c in changes { args.push(c.path.clone()) }
+    let text = p.repo(r).git(args)?
+    let out: str = ""
+    let headers = true
+    for line in std.text.lines(text) {
+        if line.starts_with("diff --git ") { headers = true; continue }
+        if headers {
+            if line.starts_with("--- ") || line.starts_with("+++ ") {
+                out.push(std.text.trim_matches(line, "\t"))
+                out.push("\n")
+                continue
+            }
+            if !(line.starts_with("@@ ") || line.starts_with("Binary files ") || line == "GIT binary patch") { continue }
+            headers = false
+        }
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}
+
 pub struct Outcome {
     /// Snapshot examined for this apply, including checkout-local files.
     pub snapshot: str
     /// Changes written to the folder, or that would be.
     pub written: Vec<Change>
+    pub merged: Vec<str> = []
+    pub saved: Option<Snap> = .None
     /// Both sides changed these. The checkout now holds them with markers.
     pub marked: Vec<str>
     /// Both sides changed these and lines cannot be merged.
@@ -40,7 +133,7 @@ pub struct Outcome {
 /// does, what merges is written, and a text file both sides changed gets
 /// conflict markers in the folder. With `atomic` nothing is written to the
 /// folder unless all of it merges, and the markers go in the checkout.
-pub fn Places.apply(p: Places, r: Record, dry: bool, force: bool, atomic: bool) -> Outcome needs { Disk } fails { Refused } {
+pub fn Places.apply(p: Places, r: Record, dry: bool, force: bool, atomic: bool) -> Outcome needs { Disk } fails { Refused, std.sys.IoError } {
     // Two checkouts of one folder merge into it one after the other.
     let lock = wait_turn(std.path.join(p.state, "apply.lock"))?
     defer std.sys.Fs.close_quiet(move lock)
@@ -55,6 +148,11 @@ pub fn Places.apply(p: Places, r: Record, dry: bool, force: bool, atomic: bool) 
         if c.before == "160000" || c.after == "160000" { fail Refused { why: "${c.path} is a repository of its own, which cannot be applied", exit: 1 } }
     }
     let out = Outcome { snapshot: theirs.clone(), written: [], marked: [], clashing: [] }
+    if !dry && wire_mode() {
+        let snap = p.keep_tree(record, "apply", theirs, p.commits(record)?)?
+        record.snaps.push(snap.clone())
+        out.saved = .Some(snap)
+    }
     // What an earlier apply marked in the folder is left alone until settled.
     let waiting: Vec<str> = []
     for path in record.in_folder {
@@ -67,6 +165,23 @@ pub fn Places.apply(p: Places, r: Record, dry: bool, force: bool, atomic: bool) 
 
     // The same paths as they are in the folder now, and nothing else.
     let real = Repo { store: mine.store.clone(), tree: record.source.clone(), index: std.path.join(mine.store, "apply.index") }
+    // A reviewed regular-file edit already has the desired blob in the
+    // private index. Compare the source to the original blob and mode before
+    // using that index. All other cases keep the three-way merge below.
+    if !record.lazy && changed.len() == 1 && waiting.is_empty() && real.matches_original(changed[0])? {
+        real.require_merge_git()?
+        out.written = changed.clone()
+        if dry { return out }
+        let direct = Repo { store: mine.store.clone(), tree: record.source.clone() }
+        // These stat records describe a different working directory. Git
+        // must compare inode and device even when size and mtime agree.
+        direct.feed(["-c", "core.checkStat=default", "-c", "core.trustctime=true", "checkout-index", "-f", "-z", "--stdin"], [changed[0].path.clone()])?
+        record.base = theirs.clone()
+        record.unresolved = []
+        p.save(record)?
+        p.note("apply", record.name, record.source)?
+        return out
+    }
     let paths = [c.path.clone() for c in changed]
     real.git(["read-tree", record.base.clone()])?
     real.feed(["update-index", "-z", "--add", "--remove", "--replace", "--stdin"], paths)?
@@ -120,6 +235,12 @@ pub fn Places.apply(p: Places, r: Record, dry: bool, force: bool, atomic: bool) 
     out.written = if clean { changed.clone() } else {
         [c.clone() for c in real.changes(folder_now, merged.0)? if !stuck.contains(c.path)]
     }
+    if !clean {
+        // Changes already present in the source are absent from written.
+        // A path written with edits from both sides is reported as merged.
+        let seen = [c.path.clone() for c in real.changes(record.base, folder_now)?]
+        out.merged = [c.path.clone() for c in out.written if seen.contains(c.path) && !out.marked.contains(c.path) && !out.clashing.contains(c.path)]
+    }
     real.check_room(out.written)?
     if dry { return out }
     let went = try real.become(out.written, merged.0)
@@ -137,6 +258,15 @@ pub fn Places.apply(p: Places, r: Record, dry: bool, force: bool, atomic: bool) 
     p.save(record)?
     p.note("apply", record.name, record.source)?
     out
+}
+
+priv fn Repo.matches_original(r: Repo, change: Change) -> bool needs { Disk } fails { Refused } {
+    if change.kind != "M" || (change.before != "100644" && change.before != "100755") || change.before != change.after { return false }
+    r.check_room([change.clone()])?
+    let path = std.path.join(r.tree, change.path)
+    let .Ok(st) = try std.sys.Fs.lstat(path) else { return false }
+    if !(st.kind is .File) || (st.mode & 64 != 0) != (change.before == "100755") { return false }
+    std.text.trim(r.git(["hash-object", "--no-filters", "--", change.path.clone()])?) == change.previous
 }
 
 /// Writes these changes to the folder, which makes it what `tree` holds.

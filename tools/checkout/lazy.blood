@@ -40,6 +40,16 @@ pub fn Places.snapshot(p: Places, r: Record) -> str needs { Disk } fails { Refus
 /// Mounts a lazy checkout where it belongs, if it is not there and served now.
 pub fn Places.attach_lazy(p: Places, r: Record) needs { Disk } fails { Refused } {
     try {
+        if kind_of(r.path) is .Some(.Symlink) {
+            let target = std.sys.Fs.read_link(r.path)?
+            for m in p.kept_mounts()? {
+                if m.what != ALL || std.path.join(m.dir, r.name) != target { continue }
+                if !is_mounted(m.dir)? { let _ = p.start()? }
+                if is_mounted(m.dir)? { return }
+            }
+            // The operator detached the shared mount. Resume with a private one.
+            std.sys.Fs.remove(r.path)?
+        }
         // A server that starts now mounts it itself.
         if !is_mounted(r.path)? { let _ = p.start()? }
         // The mount table first: a mount whose server is gone answers nothing.
@@ -58,7 +68,8 @@ pub fn Places.attach_lazy(p: Places, r: Record) needs { Disk } fails { Refused }
 
 /// Unmounts a lazy checkout and makes the server forget it.
 pub fn Places.detach_lazy(p: Places, r: Record) needs { Disk } fails { Refused, std.sys.IoError } {
-    if is_mounted(r.path)? { p.unmount(r.path)? }
+    if kind_of(r.path) is .Some(.Symlink) { std.sys.Fs.remove(r.path)? }
+    else if is_mounted(r.path)? { p.unmount(r.path)? }
     p.forget_mount(r.path)?
     let _ = p.control("drop ${r.name}")
 }

@@ -24,6 +24,19 @@ what we use `ovnfs` for.
 
 ## How it works
 
+- **Repeat reviews of a local copy** reuse the last tree and changes if the
+  base, private index and Git working tree still agree. An edit, new file,
+  deletion or changed index triggers a new snapshot. Nested repositories
+  and mounted checkouts keep their existing snapshot paths. For a single
+  regular-file edit with unchanged mode, apply checks the source blob and
+  executable bit against the base before writing through the private index.
+  Changes on both sides still go through the merge code.
+- **Sharing an NFS mount** is opt-in. Use `checkout mount @all /path/to/all`
+  in a separate location before opening lazy checkouts. An available local
+  NFS export lets new lazy checkouts link their usual path to the matching
+  folder in that mount. Removing one checkout leaves the others mounted.
+  A missing export or a different protocol uses a separate mount.
+
 - **`checkout new . --name fix --files-only`** opens a local copy for a short
   repair. Blood uses its private Git store for diff and atomic apply. The
   work folder has no usable Git repository, so choose another mode for
@@ -106,10 +119,35 @@ what we use `ovnfs` for.
   and cannot be told not to.
 - `apply` never carries package folders, ignored files, or `.beads`.
 
+## Compatibility and history
+
+Plain `new` and `fork` return the path on stdout. Use `--json` for structured
+output. A normal capture reports file counts, byte counts, repository
+roots and elapsed time. The size and hash counts describe the port's
+capture. They can differ from OVNFS for nested projects, excluded files
+and Git filters. Base IDs are local to this implementation. Never reuse
+one implementation's state directory as the other's.
+
+`ls --json` returns checkouts and snapshots together. A checkout with no
+edits since its last snapshot is clean even when it differs from the
+original capture. `diff` compares to that capture unless given a snapshot.
+After applying, use `apply --dry-run` to see pending writes. A non-preview
+apply saves the reviewed tree under the label `apply`, including when a
+merge conflicts. A fork without `--at` takes a snapshot of its parent.
+These snapshots can take disk space even after removal. Use `drop` to
+release one. A dry run does not consume a snapshot ID.
+
+`CHECKOUTS_JSON=native` selects Blood's earlier output and history
+behavior for scripts that expect the old fields, numeric IDs and
+diffs relative to the last successful apply. This setting also applies
+to plain output. The top-level `status` reports the actual running
+server. Its memory counters measure pending writes and cached blobs.
+`serve status` keeps the detailed Blood diagnostics.
+
 ## Snapshots and forks
 
 A snapshot holds the files that count as changes, and the commit the checkout
-stood on. Its number is never given twice. A fork copies the whole checkout, with
+stood on. IDs have the form s1, s2 and so on. Numeric inputs also work. A fork copies the whole checkout, with
 its snapshots. With `--at` those files and that commit are put back, while
 package folders and ignored files come along as they are now.
 
@@ -183,11 +221,11 @@ else keeps, and releases snapshots nothing uses: `--commits-only` and
 `--drop-snapshots` do that once, `rm_guard: commits` and
 `sticky_snapshots: false` in the settings always. `--sticky-snapshots` keeps
 them whatever the settings say. `rm --if-id ID` and `--if-touched TIME`, both as
-`ls --json` shows them, remove only the checkout that was looked at;
+`CHECKOUTS_JSON=native checkout ls --json` shows them, remove only the checkout that was looked at;
 `drop --if-unused` refuses while something sits on the snapshot.
 
 A checkout whose folder holds all it has, after `apply` or `land`, is removed 24
-hours later by the next command, unless its files or commit changed. `ls` shows
+hours later by the next command, unless its files or commit changed. `CHECKOUTS_JSON=native checkout ls` shows
 when. `stale_purge` in the settings sets the delay; `0` turns this off.
 
 ## Searching
@@ -282,14 +320,20 @@ kept there. What it writes stays there, for `pull`. It also needs `git` there.
 `--remote-bin PATH` on `send` and `attach` says where `checkout` is there, and
 nothing is installed. The other machine needs `ssh` access, a POSIX shell and `tar`.
 
-`plan` also says, as `ovnfs plan` does, which of the files the upstream of your
-branch has as they are (`origin`) and which only this machine has (`here`); each
-package folder with the files that decide what is in it and a hash of them
-(`cache:` entries of `.o2/ovnfs.yml`, else the lockfiles beside the folder); and
-a `lock`. The lock is made as ovnfs's public source makes it, from the rules
-with where each is written, the declared caches, `env` and the files read, so
-the same inputs should give ovnfs's number; that was checked against its source,
-not against ovnfs itself. A `.checkout-rules` file gives a number of its own.
+Run `checkout plan . --json` to inspect a transfer before you send anything.
+The report counts source files and their bytes, split by what is already
+available from each Git upstream (`origin`) and what must travel from this
+machine (`here`). Each category lists up to 20 example paths. Local and hidden
+directories each count as one entry with zero bytes. The `cache` list gives
+each root and its declared rebuild command and key files, when present.
+The `lock` covers the rules, cache recipes, environment and manifest paths.
+
+The plan tests compare complete JSON responses against ovnfs 0.2.6 for
+ordinary directories, Git repositories and nested worktrees. A project
+using Blood's `.checkout-rules` extension has its own lock. This port
+keeps its stricter handling of secret files and virtual environments.
+Use `CHECKOUTS_JSON=native checkout plan . --json` for the older Blood
+report, including lockfile guesses for undeclared package caches.
 
 `send` uses that split: the other machine is told the upstream's address
 (without any name or password in it) and the last commit both sides have, and
@@ -937,3 +981,34 @@ sudo -n unshare --net --mount --propagation private /bin/bash -ec '
 
 Check for two passes and no skips. Without noninteractive `sudo ip netns`
 the tests are skipped.
+
+## Validating checkout changes
+
+Build with Blood 0.0.30, Git 2.50 or later and a recent Node.js. From
+`tools/checkout`, run the following commands on a macOS or Linux host.
+
+```sh
+blood check
+blood test
+blood build -o checkout
+export CHECKOUT_BIN="$PWD/checkout"
+node --test --test-concurrency=1 compat.test.mjs incremental.test.mjs plan.test.mjs windows.test.mjs winfsp.test.mjs fuse.test.mjs
+(cd windows && GO111MODULE=off go test -v)
+```
+
+Set `OVNFS_BIN` to the absolute path of OVNFS 0.2.6 for the live JSON
+comparison. It opens a separate temporary checkout and stops its own
+server. Set `REQUIRE_SHARED_NFS=1` on an NFS host to fail when the
+shared mount cannot be made. Linux FUSE needs a usable `/dev/fuse` and
+`fusermount3`. Check the test runner's skipped count on each host.
+The Windows protocol tests use stand-ins for Windows processes.
+
+To exercise the actual Windows launcher from an x86-64 WSL shell, build
+the bundle into a new directory on a Windows drive and run the smoke test
+from that same distribution. It uses a temporary repository in WSL and
+does not map a drive.
+
+```sh
+bash build-windows.sh --wsl /mnt/c/Temp/checkout-test
+bash windows/smoke-wsl.sh /mnt/c/Temp/checkout-test/checkout.exe
+```

@@ -4,6 +4,9 @@ namespace checkout
 @derive(std.Json)
 pub struct Snap {
     pub id: u64
+    // A fork keeps its ancestors. Remember who actually took each snapshot.
+    pub owner: str = ""
+    pub parent: u64 = 0
     pub label: str
     pub tree: str
     /// The commit the checkout stood on, or empty.
@@ -36,9 +39,13 @@ pub fn Places.commits(p: Places, r: Record) -> str needs { Disk } fails { Refuse
 }
 
 pub fn Places.snap(p: Places, r: Record, label: str) -> Snap needs { Disk } fails { Refused, std.sys.IoError } {
+    p.keep_tree(r, label, p.snapshot(r)?, p.commits(r)?)?
+}
+
+/// Save the exact tree examined by apply, even if the checkout changes later.
+pub fn Places.keep_tree(p: Places, r: Record, label: str, tree: str, commit: str) -> Snap needs { Disk } fails { Refused, std.sys.IoError } {
     let record = r.clone()
-    let commit = p.commits(record)?
-    let made = Snap { id: p.next_snap()?, label: label.clone(), tree: p.snapshot(record)?, commit, created: std.time.format_rfc3339(std.sys.Clock.wall()) }
+    let made = Snap { id: p.next_snap()?, owner: r.name.clone(), parent: r.tip_id(), label: label.clone(), tree: tree.clone(), commit: commit.clone(), created: stamp(now_ns()) }
     record.snaps.push(made.clone())
     p.save(record)?
     p.note("snap", record.name, "${made.id}")?

@@ -39,6 +39,19 @@ priv fn PlanSet.add(mut s: PlanSet, path: str, bytes: u64) {
     if s.paths.len() < 20 { s.paths.push(path.clone()) }
 }
 
+/// The wire format omits empty path samples and undeclared cache fields.
+priv fn PlanSet.wire(s: PlanSet) -> str {
+    if s.files == 0 { return "{\"files\":0,\"bytes\":0}" }
+    std.json.encode(s)
+}
+
+priv fn PlanCache.wire(c: PlanCache) -> str {
+    let text = "{\"root\":${std.json.encode(c.root)}"
+    if !c.rebuild.is_empty() { text.push(",\"rebuild\":${std.json.encode(c.rebuild)}") }
+    if !c.key.is_empty() { text.push(",\"key\":${std.json.encode(c.key)},\"key_hash\":${std.json.encode(c.key_hash)}") }
+    "$text}"
+}
+
 /// A package or build folder: how to make it again, and what decides what is
 /// in it.
 @derive(std.Json)
@@ -50,15 +63,100 @@ pub struct PlanCache {
     key_hash: str
 }
 
+/// A Git listing stops at a nested worktree. Its paths and upstream
+/// belong to that repository, relative to the root of the whole plan.
+priv struct PlanScan {
+    repos: Vec<str>
+    warnings: Vec<str>
+    paths: Vec<str>
+    ignored: Vec<str>
+    roots: Map<str, str>
+    same: Map<str, bool>
+}
+
+priv fn plan_address(raw: str) -> str {
+    let url = std.text.split(std.text.split(raw, "?")[0], "#")[0].clone()
+    let parts = std.text.split(url, "://")
+    let tail = parts[parts.len() - 1].clone()
+    let host = std.text.split(tail, "/")[0].clone()
+    let fields = std.text.split(host, "@")
+    let prefix = if parts.len() == 2 { "${parts[0]}://" } else { "" }
+    "$prefix${fields[fields.len() - 1]}${tail[host.len()..tail.len()]}"
+}
+
+/// Keep only the first classified component of a path. A directory
+/// excluded by a rule counts once, with no bytes, independent of its contents.
+priv fn PlanScan.excluded(mut scan: PlanScan, rules: Vec<Rule>, path: str, dir: bool) -> bool {
+    let parts = std.text.split(path, "/")
+    let upto: str = ""
+    for k in 0..parts.len() {
+        if k > 0 { upto.push("/") }
+        upto.push(parts[k])
+        if scan.roots.contains(upto) { return true }
+        let class = class_of(rules, upto, dir || k + 1 < parts.len())
+        if class != "source" {
+            scan.roots.insert(upto.clone(), class)
+            return true
+        }
+    }
+    false
+}
+
+priv fn PlanScan.include_repo(mut scan: PlanScan, dir: str, rel: str, base: Option<Upstream>, paths: Vec<str>, rules: Vec<Rule>) needs { Disk } fails { Refused } {
+    let prefix = if rel.is_empty() { "" } else { "$rel/" }
+    if kind_of(std.path.join(dir, ".git")) is .Some(_) {
+        let repo = "{\"path\":${std.json.encode(rel)}"
+        let head = ask(dir, ["rev-parse", "--verify", "HEAD"])? ?? ""
+        if !head.is_empty() { repo.push(",\"head\":${std.json.encode(head)}") }
+        if base is .Some(b) {
+            let remote = std.text.split(b.name, "/")[0].clone()
+            if ask(dir, ["remote", "get-url", "--", remote])? is .Some(address) {
+                repo.push(",\"origin\":${std.json.encode(plan_address(address))}")
+            }
+            repo.push(",\"upstream\":${std.json.encode(b.name)}")
+        } else {
+            let name = if rel.is_empty() { "." } else { rel.clone() }
+            scan.warnings.push("$name has no upstream; all of its files are sent from this machine")
+        }
+        let pushed = match base { .Some(b) => b.commit == head, .None => false }
+        scan.repos.push("$repo,\"pushed\":$pushed}")
+    }
+    if !rel.is_empty() {
+        scan.roots.insert("$prefix.git", "local")
+        for entry in items(ask(dir, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"])? ?? "") {
+            scan.ignored.push("$prefix$entry")
+        }
+    }
+    let sorted = paths.clone()
+    sorted.sort()
+    for item in sorted {
+        let path = std.text.trim_matches(item, "/")
+        let full = "$prefix$path"
+        let at = std.path.join(dir, path)
+        let folder = kind_of(at) is .Some(.Dir)
+        if scan.excluded(rules, full, folder) { continue }
+        if folder {
+            if kind_of(std.path.join(at, ".git")) is .Some(_) {
+                scan.include_repo(at, full, upstream_of(at)?, files_of(at, "")?, rules)?
+            }
+            continue
+        }
+        if base is .Some(b) && b.same.contains(path) { scan.same.insert(full.clone(), true) }
+        scan.paths.push(full)
+    }
+}
+
 /// What `send` would take from a folder or checkout, without sending.
 /// `on` says where it would be launched. It changes nothing in the answer, as
 /// with ovnfs, whose public source only repeats it back.
 pub fn Places.plan(p: Places, within: str, given: Vec<str>, on: str, json: bool) needs { Disk, std.sys.Stdio } fails { Refused, std.sys.IoError } {
     if on != "cloud" && on != "peer" { fail Refused { why: "--on is cloud or peer, not $on" } }
+    let wire = json && wire_mode()
     let dir: str = ""
     let store: str = ""
     let rules: Vec<Rule> = []
     if is_name(within) && kind_of(std.path.join(p.state, "$within/record.json")) is .Some(_) {
+        if wire && !given.is_empty() { fail Refused { why: "a checkout's rules are fixed when it is created; plan its folder to try other rules" } }
         let r = p.find(within)?
         dir = r.path.clone()
         store = p.store(within)
@@ -66,18 +164,30 @@ pub fn Places.plan(p: Places, within: str, given: Vec<str>, on: str, json: bool)
         for rule in rules_of("/dev/null", given)? { rules.push(rule.clone()) }
     } else {
         dir = std.sys.Fs.resolve(within)?
+        if wire && ask(dir, ["rev-parse", "--show-toplevel"])? is .Some(top) { dir = top.clone() }
         rules = rules_of(dir, given)?
     }
     let base = upstream_of(dir)?
     let plan = Plan { on: on.clone(), files: 0, bytes: 0, rebuild: [], leave: [], warnings: [], origin: PlanSet { files: 0, bytes: 0, paths: [] }, here: PlanSet { files: 0, bytes: 0, paths: [] }, upstream: .None, cache: [], local: [], lock: "" }
     if base is .Some(b) { plan.upstream = .Some(b.name.clone()) }
-    for path in files_of(dir, store)? {
+    let source = PlanSet { files: 0, bytes: 0, paths: [] }
+    let local = source.clone()
+    let hidden = source.clone()
+    let paths = files_of(dir, store)?
+    let scan = PlanScan { repos: [], warnings: [], paths: [], ignored: [], roots: Map.new(), same: Map.new() }
+    if wire {
+        scan.include_repo(dir, "", base, paths, rules)?
+        paths = scan.paths.clone()
+        paths.sort()
+    }
+    for path in paths {
         let s = try std.sys.Fs.lstat(std.path.join(dir, path))
         if s is .Ok(st) {
             let class = class_of(rules, path, st.kind is .Dir)
             if class == "hidden" { plan.leave.push(path.clone()); continue }
+            if wire { source.add(path, st.len) }
             if class == "local" { plan.local.push(path.clone()) }
-            if base is .Some(b) && b.same.contains(path) { plan.origin.add(path, st.len) } else { plan.here.add(path, st.len) }
+            if (wire && scan.same.contains(path)) || (!wire && base is .Some(b) && b.same.contains(path)) { plan.origin.add(path, st.len) } else { plan.here.add(path, st.len) }
             plan.files += 1
             plan.bytes += st.len
             let name = std.text.ascii_lower_str(std.path.file_name(path) ?? "")
@@ -89,13 +199,40 @@ pub fn Places.plan(p: Places, within: str, given: Vec<str>, on: str, json: bool)
     if !store.is_empty() { ignored = items(Repo { store, tree: dir.clone() }.git(args)?) }
     else if ask(dir, ["rev-parse", "--git-dir"])? is .Some(_) { ignored = items(ask(dir, args)? ?? "") }
     let declared = declared_caches(dir)?
-    for found in ignored {
+    if wire {
+        for entry in scan.ignored { ignored.push(entry.clone()) }
+        for found in ignored {
+            let path = std.text.trim_matches(found, "/")
+            let folder = found.ends_with("/")
+            if is_secret(path) { scan.roots.insert(path.clone(), "local") }
+            else if !scan.excluded(rules, path, folder) { scan.roots.insert(path.clone(), if folder { "cache" } else { "local" }) }
+        }
+        let roots = scan.roots.keys_view().to_vec()
+        roots.sort()
+        for path in roots {
+            let class = scan.roots.get(path) ?? continue
+            if class == "cache" {
+                let name = std.path.file_name(path) ?? path.clone()
+                let cache = if declared.contains(path) || declared.contains(name) { cache_of(dir, path, declared)? } else { PlanCache { root: path.clone(), rebuild: "", key: [], key_hash: "" } }
+                plan.cache.push(cache)
+            } else if (try std.sys.Fs.lstat(std.path.join(dir, path))) is .Ok(info) {
+                let bytes = if info.kind is .Dir { 0 } else { info.len }
+                if class == "hidden" { hidden.add(path, bytes) } else { local.add(path, bytes) }
+            }
+        }
+    } else { for found in ignored {
         let path = std.text.trim_matches(found, "/")
         if found.ends_with("/") && (is_cache(path) || declared.contains(path)) { plan.rebuild.push(path.clone()) } else { plan.leave.push(path.clone()) }
-    }
+    } }
     for root in plan.rebuild { plan.cache.push(cache_of(dir, root, declared)?) }
     plan.lock = lock_of(dir, rules)?
-    if json { say(std.json.encode(plan))? } else {
+    if wire {
+        let cache = [c.wire() for c in plan.cache]
+        let notices = if scan.warnings.is_empty() { "null" } else { std.json.encode(scan.warnings) }
+        let response = "{\"root\":${std.json.encode(dir)},\"on\":\"$on\",\"lock\":\"${plan.lock}\",\"repos\":[${std.text.join(scan.repos, ",")}],\"source\":${source.wire()},\"origin\":${plan.origin.wire()},\"here\":${plan.here.wire()},\"cache\":[${std.text.join(cache, ",")}],\"local\":${local.wire()},\"hidden\":${hidden.wire()},\"warnings\":$notices}"
+        for path in plan.warnings { std.sys.Stdio.eprintln("warning  $path looks like a credential and would be sent") }
+        say(response)?
+    } else if json { say(std.json.encode(plan))? } else {
         say("send     ${plan.files} files, ${plan.bytes} bytes")?
         match plan.upstream {
             .Some(name) => {
@@ -131,7 +268,7 @@ priv fn upstream_of(dir: str) -> Option<Upstream> needs { Disk } fails { Refused
         else { std.text.trim(ask(dir, ["merge-base", head.clone(), name.clone()])? ?? return .None) }
     let same: Map<str, bool> = Map.new()
     for path in items(ask(dir, ["ls-tree", "-r", "-z", "--name-only", fetched.clone()])? ?? "") { same.insert(path.clone(), true) }
-    for path in items(ask(dir, ["diff", "--name-only", "-z", "--relative", fetched.clone(), "--"])? ?? "") { let _ = same.remove(path) }
+    for path in items(ask(dir, ["-c", "core.filemode=false", "diff", "--no-renames", "--name-only", "-z", "--relative", fetched.clone(), "--"])? ?? "") { let _ = same.remove(path) }
     .Some(Upstream { name, commit: fetched, same })
 }
 

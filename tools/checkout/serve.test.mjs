@@ -1445,7 +1445,7 @@ for (const how of ["is killed", "is restarted"]) {
   // A FUSE mount ends with its server, so only an NFS one keeps open files.
   test(`a file open in a mount stays open when the server ${how}`, needsNfs, (t) => {
     const l = lab(t, { "d/a": "first\nsecond\n" });
-    const path = l.ok("new", ".", "--name", "c", "--lazy").split("\n")[1].trim();
+    const path = l.ok("new", ".", "--name", "c", "--lazy");
     const reading = openSync(join(path, "d/a"), "r");
     const writing = openSync(join(path, "d/b"), "w");
     renameSync(join(path, "d"), join(path, "e"));

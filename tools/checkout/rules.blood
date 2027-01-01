@@ -185,7 +185,8 @@ priv const LARGE: u64 = 100_000_000
 /// The rules that the folder's own content calls for, and what Git is to leave
 /// out for them: Python environments, folders with a `CACHEDIR.TAG`, and files
 /// over 100 MB.
-pub fn found_rules(source: str, mut known: Map<str, bool>) -> (Vec<Rule>, str) needs { Disk } fails { Refused } {
+pub fn found_rules(source: str, mut known: Map<str, bool>) -> (Vec<Rule>, str, bool) needs { Disk } fails { Refused } {
+    let only_tracked = true
     let rules: Vec<Rule> = []
     let excluded: str = ""
     // -t prefixes each NUL-delimited path with a status and a space.
@@ -198,6 +199,7 @@ pub fn found_rules(source: str, mut known: Map<str, bool>) -> (Vec<Rule>, str) n
             if large(std.path.join(source, path)) { rules.push(large_rule(path)) }
             continue
         }
+        only_tracked = false
         let name = std.path.file_name(path) ?? ""
         let above = std.path.parent(path) ?? ""
         if name == "pyvenv.cfg" && !above.is_empty() {
@@ -209,7 +211,7 @@ pub fn found_rules(source: str, mut known: Map<str, bool>) -> (Vec<Rule>, str) n
             excluded.push("/${literal(path)}\n")
         }
     }
-    (rules, excluded)
+    (rules, excluded, only_tracked)
 }
 
 pub fn large_rule(path: str) -> Rule { Rule { class: "local", pattern: "/${literal(path)}", from: BUILT_IN } }

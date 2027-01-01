@@ -13,7 +13,7 @@ const fused = (at) => readFileSync("/proc/self/mounts", "utf8").includes(` ${at}
 test("a Git folder opens by FUSE, and nothing is copied", { skip: only }, (t) => {
   const big = "x".repeat(3_000_000);
   const l = lab(t, { a: "one\n", "d/b": "two\n", big });
-  assert.match(l.ok("new", ".", "--name", "c"), /c  <-/);
+  assert.equal(l.ok("new", ".", "--name", "c"), l.work);
   assert.ok(fused(l.work), "not mounted by FUSE");
   // The private folder is what takes writes: no file of the source is in it.
   const upper = join(l.root, "state/c/upper");

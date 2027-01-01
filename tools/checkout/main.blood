@@ -29,6 +29,11 @@ pub fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !text.is_empty() && !text.ends_with("\n") { std.sys.Stdio.write_out("\n")? }
 }
 
+priv fn opened_path(r: Record, source: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.eprintln("${r.name}  ←  $source")
+    say(r.path)?
+}
+
 pub fn lines_of(changes: Vec<Change>) -> str { std.text.join(["${c.kind}\t${c.path}" for c in changes], "\n") }
 
 /// From about here a mounted checkout is the slower one to read through.
@@ -41,6 +46,7 @@ priv fn Places.listed(p: Places, r: Record, dirty: bool) -> Listed needs { Disk 
 }
 
 priv fn Places.list_snaps(p: Places, snaps: Vec<Snap>, json: bool) needs { Disk, std.sys.Stdio } fails { Refused, std.sys.IoError } {
+    if !json && wire_mode() { say(snapshot_table(snaps))?; return }
     if !json { for s in snaps { say("${s.id}  ${s.created}  ${s.label}")? }; return }
     let all = p.records()?
     let out: Vec<ListedSnap> = []
@@ -176,10 +182,10 @@ priv fn run(c: Cli) -> u8 needs { Disk, std.sys.Stdio, std.sys.Signals, std.sys.
         .Bench { dir, proto } => p.bench(dir ?? "", proto, c.json)?,
         .BenchIo { kind, file } => bench_io(kind, file)?,
         .Tune { project, proto, runs, max_regression } => p.tune(project ?? "", proto, runs, max_regression, c.json)?,
-        .Status => { return p.serve_command("status", p.memory, c.json)? },
-        .Start => { return p.serve_command("start", p.memory, c.json)? },
-        .Stop => { return p.serve_command("stop", p.memory, c.json)? },
-        .Restart => { return p.serve_command("restart", p.memory, c.json)? },
+        .Status => { return p.serve_command("status", p.memory, c.json, wire_mode())? },
+        .Start => { return p.serve_command("start", p.memory, c.json, wire_mode())? },
+        .Stop => { return p.serve_command("stop", p.memory, c.json, wire_mode())? },
+        .Restart => { return p.serve_command("restart", p.memory, c.json, wire_mode())? },
         .Ctl { op, arg } => {
             // Three requests of this server take a word; all else is JSON. `stop` is
             // one of those: as in ovnfs it unmounts, and refuses a mount in use.
@@ -211,6 +217,7 @@ priv fn run(c: Cli) -> u8 needs { Disk, std.sys.Stdio, std.sys.Signals, std.sys.
         .Link { host, remote_bin } => p.link(host, remote_bin)?,
         .Unlink { host } => p.unlink(host)?,
         .New { dir, name, rev, with, from, base, take, rule, lazy, copy, files_only, backend } => {
+            let from = snapshot_option(from)?
             if files_only && (lazy || !rev.is_empty() || from.is_some() || !base.is_empty() || !backend.is_empty()) {
                 fail Refused { why: "--files-only copies a local working folder and cannot use a revision, snapshot, mount or backend override" }
             }
@@ -219,23 +226,31 @@ priv fn run(c: Cli) -> u8 needs { Disk, std.sys.Stdio, std.sys.Signals, std.sys.
             if base.is_empty() && p.linked(dir)? is .Some(found) {
                 if files_only { fail Refused { why: "--files-only needs a local folder" } }
                 let r = p.open_linked(found.0, found.1, name.clone())?
-                say(if c.json { "{\"checkout\":${std.json.encode(p.listed(r, false)?)}}" } else { "${r.name}  <-  ${r.source}\n  ${r.path}" })?
+                if c.json && wire_mode() { say("{\"checkout\":${r.wire(false, r.created)},\"warnings\":[]}")? }
+                else if c.json { say("{\"checkout\":${std.json.encode(p.listed(r, false)?)}}")? }
+                else { opened_path(r, r.source)? }
                 return 0
             }
+            let started = now_ns()
             let made = p.open_either(Wish { dir: dir.clone(), name: name.clone(), rev: rev.clone(), with: with.clone(), from, base: base.clone(), take: take.clone(), rules: rule.clone(), lazy, files_only, how: if files_only { "rcopy" } else { backend.clone() } }, copy || files_only)?
             if made.record.jj.is_empty() && kind_of(std.path.join(made.record.source, ".jj")) is .Some(.Dir) {
                 std.sys.Stdio.eprintln("checkout: ${made.record.name} has no jj workspace; is `jj` installed?")
             }
             let r = made.record
+            if c.json && wire_mode() {
+                say(p.open_json(made, started, made.forked.is_empty() && from.is_none() && base.is_empty())?)?
+                return 0
+            }
             if !made.forked.is_empty() {
-                say(if c.json { "{\"checkout\":${std.json.encode(p.listed(r, !p.work_done(r)?.1.is_empty())?)}}" } else { "${r.name}  <-  ${made.forked}\n  ${r.path}" })?
+                if c.json { say("{\"checkout\":${std.json.encode(p.listed(r, !p.work_done(r)?.1.is_empty())?)}}")? } else { opened_path(r, made.forked)? }
                 return 0
             }
             if c.json {
                 say("{\"checkout\":${std.json.encode(p.listed(r, false)?)},\"files\":${made.files},\"caches\":${made.caches},\"left_out\":${std.json.encode(made.left_out)}}")?
             } else {
-                say("${r.name}  <-  ${r.source}\n  ${r.path}\n  ${made.files} files, ${made.caches} package folders")?
-                if !made.left_out.is_empty() { say("  left out: ${std.text.join(made.left_out, ", ")}")? }
+                opened_path(r, r.source)?
+                std.sys.Stdio.eprintln("  ${made.files} files, ${made.caches} package folders")
+                if !made.left_out.is_empty() { std.sys.Stdio.eprintln("  left out: ${std.text.join(made.left_out, ", ")}") }
                 if r.lazy && made.files > MANY_FILES { std.sys.Stdio.eprintln("${made.files} tracked files: `--copy` takes longer to open, and reads them several times faster than this mount") }
             }
         },
@@ -248,14 +263,15 @@ priv fn run(c: Cli) -> u8 needs { Disk, std.sys.Stdio, std.sys.Signals, std.sys.
             let ahead = words.len() - std.num.min(after, words.len())
             if ahead > 1 { fail Refused { why: "checkout diff CHECKOUT [SNAPSHOT] [-- PATH...]", exit: 2 } }
             let from: Option<u64> = if ahead == 1 {
-                let n: Option<u64> = try std.num.parse_u64(words[0])
+                let n = snapshot_number(words[0])
                 match n { .Some(id) => .Some(id), .None => fail Refused { why: "${words[0]} is no snapshot; paths go after --: checkout diff $name -- ${words[0]}", exit: 2 } }
-            } else { since }
+            } else { snapshot_option(since)? }
             if from is .Some(id) { r.base = r.at(id)?.tree }
+            else if wire_mode() && !r.origin.is_empty() { r.base = r.origin.clone() }
             let lock = hold(std.path.join(p.state, "$name/lock"))?
             defer std.sys.Fs.close_quiet(move lock)
             p.note_nested(r)?
-            p.diff(r, DiffAsked { patch, binary, stat, name_only, paths: [words[k].clone() for k in ahead..words.len()] }, c.json, color)?
+            p.diff(r, DiffAsked { patch, binary, stat, name_only, from: match from { .Some(id) => "s$id", .None => "base" }, paths: [words[k].clone() for k in ahead..words.len()] }, c.json, color)?
         },
         .LinkServe { name, socket } => p.link_serve(name, socket)?,
         .LinkPipe { .. } => {},
@@ -300,7 +316,8 @@ priv fn run(c: Cli) -> u8 needs { Disk, std.sys.Stdio, std.sys.Signals, std.sys.
             p.note_nested(r)?
             let done = p.apply(r, dry_run, force, all_or_none)?
             let stuck = !done.marked.is_empty() || !done.clashing.is_empty()
-            if c.json {
+            if c.json && wire_mode() { say(done.wire(r))? }
+            else if c.json {
                 say("{\"applied\":${std.json.encode(named(done.written))},\"marked\":${std.json.encode(done.marked)},\"clashing\":${std.json.encode(done.clashing)},\"dry_run\":$dry_run}")?
             } else if stuck {
                 for change in done.written { say("${mark(color, change.kind)}\t${change.path}")? }
@@ -315,7 +332,10 @@ priv fn run(c: Cli) -> u8 needs { Disk, std.sys.Stdio, std.sys.Signals, std.sys.
                 if !done.clashing.is_empty() { std.sys.Stdio.eprintln("`checkout apply $name --force` uses the checkout's version of the files that cannot be merged") }
             } else if done.written.is_empty() { std.sys.Stdio.eprintln("nothing to apply") } else { for change in done.written { say("${mark(color, change.kind)}\t${change.path}")? } }
             if stuck { return 1 }
-            if !dry_run { p.say_purge(name, done.snapshot)? }
+            if !dry_run {
+                let checked: Option<str> = match done.saved { .Some(s) => .Some(s.commit.clone()), .None => .None }
+                p.say_purge(name, done.snapshot, checked)?
+            }
         },
         .Land { name, dry_run, markers, rebase, skip_dirty } => {
             let r = p.find(name)?
@@ -347,15 +367,31 @@ priv fn run(c: Cli) -> u8 needs { Disk, std.sys.Stdio, std.sys.Signals, std.sys.
             let lock = hold(std.path.join(p.state, "$name/lock"))?
             defer std.sys.Fs.close_quiet(move lock)
             let made = p.snap(r, label.clone())?
-            say(if c.json { std.json.encode(made) } else { "${made.id}" })?
+            if wire_mode() {
+                say(if c.json { "{\"snapshot\":${made.wire(name, wait)}}" } else { "s${made.id}" })?
+                if !c.json {
+                    let suffix = if wait { " tree ${made.tree[0..12]}" } else { "" }
+                    std.sys.Stdio.eprintln("snapshot s${made.id} of $name$suffix")
+                }
+            } else { say(if c.json { std.json.encode(made) } else { "${made.id}" })? }
         },
         .Fork { from, to, name, label, at } => {
             let r = p.find(from)?
             let lock = hold(std.path.join(p.state, "$from/lock"))?
             defer std.sys.Fs.close_quiet(move lock)
+            let at = snapshot_option(at)?
             if label is .Some(_) && at is .Some(_) { fail Refused { why: "-m labels a new snapshot, --at names an old one: give one of them" } }
-            let start: Option<u64> = if label is .Some(text) { .Some(p.snap(r, text.clone())?.id) } else { at }
+            let fresh: Option<Snap> = if label.is_some() || (at.is_none() && wire_mode()) { .Some(p.snap(r, label ?? "")?) } else { .None }
+            let start: Option<u64> = match fresh { .Some(s) => .Some(s.id), .None => at }
             let made = p.fork(p.find(from)?, match name { .Some(n) => Option.Some(n.clone()), .None => to.clone() }, start)?
+            if wire_mode() {
+                if !c.json { opened_path(made, from)? }
+                else {
+                    let first = match fresh { .Some(s) => "\"snapshot\":${s.wire(from, false)},", .None => "" }
+                    say("{$first\"checkout\":${made.wire(false, made.created)}}")?
+                }
+                return 0
+            }
             say(if c.json { "{\"checkout\":${std.json.encode(p.listed(made, !p.work_done(made)?.1.is_empty())?)}}" } else { "${made.name}  <-  $from\n  ${made.path}" })?
         },
         .Run { dir, rev, with, name, take, rule, keep, on, lazy, copy, words } => {
@@ -397,6 +433,7 @@ priv fn run(c: Cli) -> u8 needs { Disk, std.sys.Stdio, std.sys.Signals, std.sys.
             say(if c.json { std.json.encode(found.decision) } else { "${found.decision.class}\t${found.decision.path}\t${found.why}" })?
         },
         .Ls { dir, idle, no_diff } => {
+            if c.json && wire_mode() { say(p.wire_list(dir, idle, no_diff, true, color)?)?; return 0 }
             // A plain name is a checkout, if there is one; a folder can be given as ./name.
             if dir is .Some(d) && is_name(d) && kind_of(std.path.join(p.state, "$d/record.json")) is .Some(_) {
                 p.list_snaps(p.find(d)?.snaps, c.json)?
@@ -408,6 +445,7 @@ priv fn run(c: Cli) -> u8 needs { Disk, std.sys.Stdio, std.sys.Signals, std.sys.
                 for h in p.records()? { if h.record.name == d { for s in h.record.snaps { kept.push(s.clone()) } } }
                 if !kept.is_empty() { p.list_snaps(kept, c.json)?; return 0 }
             }
+            if wire_mode() { say(p.wire_list(dir, idle, no_diff, false, color)?)?; return 0 }
             let found: Vec<Listed> = []
             for r in p.matching(filter_of(dir, idle, no_diff)?)? { found.push(p.listed(r, !p.work_done(r)?.1.is_empty())?) }
             if c.json { say("{\"checkouts\":${std.json.encode(found)}}")? } else {
@@ -445,6 +483,7 @@ priv fn run(c: Cli) -> u8 needs { Disk, std.sys.Stdio, std.sys.Signals, std.sys.
             p.glob(Globbing { pattern: pattern.clone(), kind: kind.clone(), limit, newest: mtime, git_markers, walk }, within, c.json)?
         },
         .Drop { snapshot, if_unused } => {
+            let snapshot = snapshot_number(snapshot) ?? fail Refused { why: "invalid snapshot $snapshot", exit: 1 }
             if if_unused {
                 let on = dependents(p.records()?, snapshot)
                 if !on.0.is_empty() || !on.1.is_empty() {
@@ -466,7 +505,7 @@ priv fn run(c: Cli) -> u8 needs { Disk, std.sys.Stdio, std.sys.Signals, std.sys.
             let how = removal(commits_only, drop_snapshots, sticky_snapshots)?
             if !force && p.guard_loss(r, how.commits)? is .Some(why) { fail Refused { why: "$name has $why; --force deletes them for good", exit: 1 } }
             p.discard_checkout(r, how)?
-            if !how.drop_snaps && !r.snaps.is_empty() { std.sys.Stdio.eprintln("kept: snapshot(s) ${std.text.join(["${s.id}" for s in r.snaps], ", ")}; `checkout new --from ID` opens one, `checkout drop ID` releases it") }
+            if !wire_mode() && !how.drop_snaps && !r.snaps.is_empty() { std.sys.Stdio.eprintln("kept: snapshot(s) ${std.text.join(["${s.id}" for s in r.snaps], ", ")}; `checkout new --from ID` opens one, `checkout drop ID` releases it") }
             if c.json { say("{}")? }
         },
     }
@@ -539,8 +578,8 @@ priv fn Places.mesh_command(p: Places, action: str, arg: Option<str>, at: Option
 }
 
 /// Marks a checkout whose folder holds all it has, and says when it goes.
-priv fn Places.say_purge(p: Places, name: str, applied: str = "") needs { Disk, std.sys.Stdio } fails { Refused } {
-    if p.mark_stale(name, applied)? is .Some(at) { std.sys.Stdio.eprintln("$name is removed at ${stamp(at)} unless it changes before then") }
+priv fn Places.say_purge(p: Places, name: str, applied: str = "", checked: Option<str> = .None) needs { Disk, std.sys.Stdio } fails { Refused } {
+    if p.mark_stale(name, applied, checked)? is .Some(at) { std.sys.Stdio.eprintln("$name is removed at ${stamp(at)} unless it changes before then") }
 }
 
 /// The checkout whose folder `dir` is in.

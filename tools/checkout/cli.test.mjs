@@ -158,7 +158,7 @@ test("what cannot be merged needs --force", (t) => {
   l.put("bin", Buffer.from([0, 3]));
   l.put("gone", "x\nedited\n");
   const before = l.state();
-  assert.deepEqual(JSON.parse(l.run("--json", "apply", "c", "--atomic").stdout).clashing, [
+  assert.deepEqual(JSON.parse(l.run("--json", "apply", "c", "--atomic").stdout).conflicts.map(c => c.path), [
     "bin",
     "gone",
   ]);
@@ -302,14 +302,14 @@ test("snapshots can be listed, compared with and forked from", (t) => {
   l.ok("new", ".", "--name", "c");
   l.edit("a", "2\n");
   l.edit("new/x", "x\n");
-  assert.equal(l.ok("snap", "c", "-m", "it works"), "1");
+  assert.equal(l.ok("snap", "c", "-m", "it works"), "s1");
   l.edit("a", "3\n");
   l.edit("later", "l\n");
   l.edit("out/log", "kept\n");
   rmSync(join(l.work, "b"));
   rmSync(join(l.work, "new"), { recursive: true });
-  assert.equal(l.ok("snap", "c"), "2");
-  assert.match(l.ok("ls", "c"), /^1  \S+  it works\n2  \S+/);
+  assert.equal(l.ok("snap", "c"), "s2");
+  assert.match(l.ok("ls", "c"), /^ID\s+LABEL\s+CREATED\s+TREE\ns1\s+it works\s+.*\ns2\s+/);
   assert.deepEqual(l.ok("diff", "c", "--since", "1").split("\n"), [
     "M\ta",
     "D\tb",
@@ -352,6 +352,7 @@ test("removing a checkout keeps its snapshots, and one can be opened again", (t)
   l.edit("a", "2\n");
   inside(l.work, "commit", "-qm", "two", "a");
   l.edit("new", "n\n");
+  l.env.CHECKOUTS_JSON = "native";
   assert.equal(l.ok("snap", "c", "-m", "keep me"), "1");
   // What a snapshot holds is not lost, so this needs no --force.
   const gone = l.run("rm", "c");
@@ -379,6 +380,8 @@ test("removing a checkout keeps its snapshots, and one can be opened again", (t)
 
 test("a dropped snapshot is gone, from the forks and the removed checkouts too", (t) => {
   const l = lab(t, { a: "1\n" });
+  // Legacy forks inherit the existing snapshots without creating another.
+  l.env.CHECKOUTS_JSON = "native";
   l.ok("new", ".", "--name", "c");
   l.ok("snap", "c", "-m", "one");
   l.ok("snap", "c", "-m", "two");
@@ -701,7 +704,7 @@ test("prune removes what matches, says so first, and keeps unapplied work", (t) 
   assert.equal(work().length, 4);
   l.ok("prune", ".", "--idle", "1d");
   assert.deepEqual(work(), ["changed", "fresh"]);
-  assert.match(l.ok("ls", "saved"), /^1 /);
+  assert.match(l.ok("ls", "saved"), /^s1\s/m);
   l.ok("prune", "--idle", "1d", "--force");
   assert.deepEqual(work(), ["fresh"]);
   l.ok("prune", "--no-diff");
@@ -762,6 +765,7 @@ test("plan says what would be sent, rebuilt and left, and warns", (t) => {
   l.put("node_modules/m", "m");
   l.put("out/o", "o");
   l.put(".env", "K=1");
+  l.env.CHECKOUTS_JSON = "native";
   const plan = JSON.parse(l.ok("--json", "plan", "--rule", "hidden a"));
   assert.deepEqual(plan.rebuild, ["node_modules"]);
   assert.deepEqual(plan.leave.sort(), [".env", "a", "out"]);

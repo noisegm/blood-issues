@@ -26,7 +26,7 @@ pub enum Command {
         @cli.Command(help: "Bring this ignored file or folder too", value_name: "PATH")
         with: Vec<str>,
         @cli.Command(help: "Start from this snapshot; its checkout may be gone", value_name: "SNAPSHOT")
-        from: Option<u64>,
+        from: Option<str>,
         @cli.Command(help: "Open what this checkout, or the capture with this id, started from", value_name: "CHECKOUT")
         base: str = "",
         @cli.Command(help: "Copy SRC to PATH in the checkout", value_name: "SRC:PATH")
@@ -61,7 +61,7 @@ pub enum Command {
         @cli.Command(help: "Only the paths")
         name_only: bool,
         @cli.Command(help: "Count from this snapshot, not from the start", value_name: "SNAPSHOT")
-        since: Option<u64>,
+        since: Option<str>,
         @cli.Command(positional: true, value_name: "[SNAPSHOT] [-- PATH...]")
         words: Vec<str>,
     },
@@ -193,7 +193,7 @@ pub enum Command {
         @cli.Command(short: "m", help: "Snapshot the files under this label first, and start there", value_name: "LABEL")
         label: Option<str>,
         @cli.Command(help: "Start from this snapshot, not from the files as they are", value_name: "SNAPSHOT")
-        at: Option<u64>,
+        at: Option<str>,
     },
     /// Run a command in a checkout that is deleted afterwards.
     Run {
@@ -331,7 +331,7 @@ pub enum Command {
     /// Release a snapshot.
     Drop {
         @cli.Command(positional: true)
-        snapshot: u64,
+        snapshot: str,
         @cli.Command(help: "Refuse while a checkout or another snapshot sits on it")
         if_unused: bool,
     },

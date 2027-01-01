@@ -89,7 +89,9 @@ test("grep prints no secret of a folder", (t) => {
 test("plan, send and push leave every secret here", (t) => {
   const l = folder(t, remoteLab);
   const plan = JSON.parse(l.ok("--json", "plan", ".", "--on", "peer"));
-  const sent = [...plan.origin.paths, ...plan.here.paths];
+  const sent = [...(plan.origin.paths ?? []), ...(plan.here.paths ?? [])];
+  assert.ok(sent.includes("keys.md"));
+  assert.equal(plan.source.files, plan.origin.files + plan.here.files);
   assert.deepEqual(
     sent.filter((p) => SECRET.includes(p) || TRACKED.includes(p)),
     [],
