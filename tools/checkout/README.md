@@ -223,7 +223,7 @@ shows the agent session that opened a checkout, taken from `PI_SESSION_ID`.
 `run` gives the command our input and output, and ends with its exit code. The
 checkout is deleted whatever happens, unless you say `--keep`. Ctrl-C or `kill`
 ends the command first, and gives 130. The command is **not** confined: it can
-write elsewhere on the disk as you can. Use `code-agent` for programs you do not
+write elsewhere on the disk as you can. Use `ompulse` for programs you do not
 trust.
 
 The folder can stand before `--` (`run DIR -- COMMAND`); asked from a folder
@@ -715,7 +715,7 @@ only if newer. Nothing here publishes a build.
 for this: the commands append to `events.jsonl` beside the records, and it follows
 that file. Checkouts go to `~/agent-checkouts` and records to
 `~/.local/state/checkouts`. `--mount` and `--state` change that, then
-`CHECKOUTS_DIR` and `CHECKOUTS_STATE`, then `mount:` and `state:` lines in
+`CHECKOUTS_DIR` and `CHECKOUTS_STATE`, then `OVNFS_MOUNT` and `OVNFS_STATE`, then `mount:` and `state:` lines in
 `~/.config/checkouts/settings`, in that order. `version` prints the version and
 the Blood it was built with.
 

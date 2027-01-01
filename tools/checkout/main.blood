@@ -84,7 +84,11 @@ priv fn run_in(dir: str, words: Vec<str>) -> (str, Vec<str>) needs { std.sys.Env
 priv fn run(c: Cli) -> u8 needs { Disk, std.sys.Stdio, std.sys.Signals, std.sys.Poll } fails { Refused, std.sys.IoError } {
     // Before `places`, which makes the folders.
     if c.command is .Version {
-        say(if c.json { "{\"version\":\"$VERSION\",\"toolchain\":\"blood 0.0.23\"}" } else { "checkout $VERSION, built with blood 0.0.23" })?
+        if c.json {
+            let os = std.text.lower(run_for(["uname", "-s"]) ?? "unknown")
+            let arch = match (run_for(["uname", "-m"]) ?? "unknown") { "x86_64" => "amd64", "aarch64" => "arm64", other => other.clone() }
+            say("{\"version\":\"$VERSION\",\"go\":\"\",\"os\":${std.json.encode(os)},\"arch\":${std.json.encode(arch)},\"toolchain\":\"blood 0.0.23\"}")?
+        } else { say("checkout $VERSION, built with blood 0.0.23")? }
         return 0
     }
     let color = colored(c.color)?
@@ -276,7 +280,8 @@ priv fn run(c: Cli) -> u8 needs { Disk, std.sys.Stdio, std.sys.Signals, std.sys.
             let tree = p.without_secrets(r, p.snapshot(r)?)?
             say(if c.json { "{\"store\":${std.json.encode(store)},\"tree\":\"$tree\"}" } else { "$store $tree" })?
         },
-        .Apply { name, dry_run, force, atomic, branch } => {
+        .Apply { name, dry_run, force, atomic, merge, branch } => {
+            if merge && (atomic || branch is .Some(_)) { fail Refused { why: "--merge cannot be used with --atomic or --branch" } }
             let r = p.find(name)?
             let lock = hold(std.path.join(p.state, "$name/lock"))?
             defer std.sys.Fs.close_quiet(move lock)
@@ -291,7 +296,7 @@ priv fn run(c: Cli) -> u8 needs { Disk, std.sys.Stdio, std.sys.Signals, std.sys.
                 if !dry_run && done.loose.is_empty() { p.say_purge(name)? }
                 return 0
             }
-            let all_or_none = atomic || (own_settings()?.apply ?? "atomic") == "atomic"
+            let all_or_none = atomic || (!merge && (own_settings()?.apply ?? "atomic") == "atomic")
             p.note_nested(r)?
             let done = p.apply(r, dry_run, force, all_or_none)?
             let stuck = !done.marked.is_empty() || !done.clashing.is_empty()

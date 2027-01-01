@@ -168,6 +168,8 @@ pub enum Command {
         force: bool,
         @cli.Command(help: "Require a clean merge before writing (default, overrides apply: merge)")
         atomic: bool,
+        @cli.Command(help: "Apply clean files and write text conflict markers in the source, like ovnfs")
+        merge: bool,
         @cli.Command(help: "Put the commits made in the checkout on this branch instead, and leave the files alone")
         branch: Option<str>,
     },

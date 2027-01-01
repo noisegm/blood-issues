@@ -459,3 +459,36 @@ test("files-only keeps a private base, tracked changes and local exclusions", (t
   assert.notEqual(l.run("new", ".", "--files-only", "--lazy").status, 0);
   assert.notEqual(l.run("new", ".", "--files-only", "--rev", "HEAD").status, 0);
 });
+
+test("ovnfs locations are fallbacks and version reports the host", (t) => {
+  const l = homed(t, { a: "base" });
+  l.env.OVNFS_MOUNT = join(l.root, "ov-work");
+  l.env.OVNFS_STATE = join(l.root, "ov-state");
+  const info = JSON.parse(l.ok("--json", "version"));
+  assert.equal(info.os, process.platform);
+  assert.equal(info.arch, process.arch === "x64" ? "amd64" : process.arch);
+  assert.equal(info.go, "");
+  l.ok("new", ".", "--copy", "--name", "c");
+  assert.ok(existsSync(l.work));
+  assert.ok(!existsSync(l.env.OVNFS_STATE));
+  delete l.env.CHECKOUTS_DIR;
+  delete l.env.CHECKOUTS_STATE;
+  l.ok("new", ".", "--copy", "--name", "d");
+  assert.ok(existsSync(join(l.env.OVNFS_MOUNT, "d", "a")));
+  assert.ok(existsSync(l.env.OVNFS_STATE));
+});
+
+test("ovnfs merge writes clean paths and marks conflicting text", (t) => {
+  const l = homed(t, { a: "base\n", b: "keep\n" });
+  l.ok("new", ".", "--copy", "--name", "c");
+  l.edit("a", "candidate\n");
+  l.edit("b", "changed\n");
+  l.put("a", "concurrent\n");
+  assert.match(l.run("apply", "c", "--merge", "--atomic").stderr, /--merge cannot/);
+  assert.equal(l.has("b"), "keep\n");
+  const result = l.run("--json", "apply", "c", "--merge");
+  assert.equal(result.status, 1);
+  assert.deepEqual(JSON.parse(result.stdout).marked, ["a"]);
+  assert.match(l.has("a"), /<<<<<<<.*[\s\S]*>>>>>>>/);
+  assert.equal(l.has("b"), "changed\n");
+});

@@ -27,8 +27,8 @@ pub fn places(mount: Option<str>, records: Option<str>) -> Places needs { Disk }
         allow: "",
         write_memory,
         memory,
-        work: match mount { .Some(d) => d.clone(), .None => std.sys.Env.var("CHECKOUTS_DIR") ?? set.mount ?? std.path.join(home, "agent-checkouts") },
-        state: match records { .Some(d) => d.clone(), .None => std.sys.Env.var("CHECKOUTS_STATE") ?? set.state ?? std.path.join(state, "checkouts") },
+        work: match mount { .Some(d) => d.clone(), .None => std.sys.Env.var("CHECKOUTS_DIR") ?? std.sys.Env.var_non_empty("OVNFS_MOUNT") ?? set.mount ?? std.path.join(home, "agent-checkouts") },
+        state: match records { .Some(d) => d.clone(), .None => std.sys.Env.var("CHECKOUTS_STATE") ?? std.sys.Env.var_non_empty("OVNFS_STATE") ?? set.state ?? std.path.join(state, "checkouts") },
     }
     folder(p.work)?
     folder(p.state)?

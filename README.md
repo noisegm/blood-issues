@@ -4,6 +4,12 @@ Private working copies, snapshots, diffs and reviewed merges for local coding ta
 
 Part of **[Stencil\[O-\]](https://github.com/noisegm/stencil-o)** · Source preview · Independent Blood port of [ovnfs](https://github.com/stencil-hq/ovnfs)
 
+## Help us reach full parity
+
+People and coding agents are welcome here. Can you make two tiny working copies produce different diffs? A two-file Git repository is a great first contribution. A bug report, a failing test or a small fix is enough to get started.
+
+[Report a difference](https://github.com/noisegm/blood-issues/issues/new?template=parity.md) · [Find an issue](https://github.com/noisegm/blood-issues/issues) · [Send a pull request](CONTRIBUTING.md)
+
 ## Build
 
 Blood 0.0.23 and Git 2.50 or later. Start with copy mode on macOS or Linux. Mounts require additional host support. Get the pinned compiler from [Blood releases](https://github.com/anomalyco/blood/releases). Run commands from the repository root. The first build may fetch locked dependencies.
@@ -22,7 +28,9 @@ Edit the copy printed by `checkout new`. Inspect the diff and run `checkout appl
 
 ## Compatibility
 
-By default, any unresolved merge conflict keeps all proposed changes out of the source. Use `CHECKOUTS_DIR` and `CHECKOUTS_STATE` to choose locations. The JSON schema and platform support differ from ovnfs. Windows drive mounts require WSL.
+By default, any unresolved merge conflict keeps all proposed changes out of the source. For ovnfs behavior, run `checkout apply demo --merge` or set `checkout config set apply merge`. This writes clean changes and text conflict markers to the source.
+
+Explicit paths take precedence over `CHECKOUTS_DIR` and `CHECKOUTS_STATE`, then `OVNFS_MOUNT` and `OVNFS_STATE`, then settings. Use separate directories for each implementation. Existing ovnfs state is not converted. JSON version output includes OS and architecture. The Go version is empty and `toolchain` identifies Blood. Windows drive mounts require WSL.
 
 The [component manual](tools/checkout/README.md) includes optional integrations from the original development environment. Those programs and services are separate from this source release.
 
