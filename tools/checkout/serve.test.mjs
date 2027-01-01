@@ -1211,7 +1211,12 @@ function standIn(l, name) {
   mkdirSync(bin);
   const log = join(bin, "told");
   writeFileSync(join(bin, name), `#!/bin/sh\necho "$@" >> "${log}"\n`, { mode: 0o755 });
-  const env = { ...l.env, HOME: join(l.root, "home"), PATH: `${bin}:${process.env.PATH}` };
+  // The watcher prefers launchctl wherever it finds it. Hide it only for the
+  // systemctl stand-in so a Mac can exercise both watcher implementations.
+  const path = process.env.PATH.split(":").filter(
+    (dir) => name !== "systemctl" || !existsSync(join(dir, "launchctl")),
+  );
+  const env = { ...l.env, HOME: join(l.root, "home"), PATH: [bin, ...path].join(":") };
   delete env.XDG_CONFIG_HOME;
   const run = (...a) => spawnSync(BIN, a, { cwd: l.src, encoding: "utf8", env });
   return { env, run, told: () => readFileSync(log, "utf8").trim().split("\n") };
@@ -1287,9 +1292,7 @@ test("a mount in use is refused with who holds it", async (t) => {
 });
 
 for (const tool of ["launchctl", "systemctl"]) {
-  // On a Mac the real launchctl is always on the PATH, and is the one meant.
-  const skip = tool === "systemctl" && process.platform === "darwin";
-  test(`serve install has ${tool} keep a watcher that restarts the server`, { skip }, async (t) => {
+  test(`serve install has ${tool} keep a watcher that restarts the server`, async (t) => {
     const l = mounts(t);
     const s = standIn(l, tool);
     l.ok("new", ".", "--name", "c", "--copy");
@@ -1405,40 +1408,35 @@ test("the server and a share end by themselves when their state folder goes", as
 });
 
 for (const tool of ["launchctl", "systemctl"]) {
-  const skip = tool === "systemctl" && process.platform === "darwin";
-  test(
-    `the watcher takes itself out of ${tool} when its state folder goes`,
-    { skip },
-    async (t) => {
-      const l = lab(t, { a: "1\n" });
-      const s = standIn(l, tool);
-      l.ok("new", ".", "--name", "c", "--copy");
-      const done = s.run("serve", "install");
-      assert.equal(done.status, 0, done.stderr);
-      const file = done.stdout.trim().split(", by ")[1];
-      const state = l.env.CHECKOUTS_STATE;
-      const keeper = spawn(
-        BIN,
-        ["--state", state, "--mount", l.env.CHECKOUTS_DIR, "serve", "keep"],
-        {
-          env: s.env,
-          stdio: "ignore",
-        },
-      );
-      l.cleanup.push(() => keeper.kill("SIGKILL"));
-      const ended = new Promise((done) => keeper.on("exit", done));
-      await until("the watcher started no server", () => running(l));
-      rmSync(state, { recursive: true, force: true });
-      assert.equal(await ended, 0);
-      await gone("still running without a state folder", state);
-      assert.ok(!existsSync(file), "the system would start it again");
-      assert.match(s.told().join("\n"), tool === "launchctl" ? /^bootout /m : /--user stop /);
-      // Started once more, as a system that had not forgotten it would.
-      const again = spawnSync(BIN, ["--state", state, "serve", "keep"], { env: s.env });
-      assert.equal(again.status, 0);
-      assert.ok(!existsSync(state), "made anew");
-    },
-  );
+  test(`the watcher takes itself out of ${tool} when its state folder goes`, async (t) => {
+    const l = lab(t, { a: "1\n" });
+    const s = standIn(l, tool);
+    l.ok("new", ".", "--name", "c", "--copy");
+    const done = s.run("serve", "install");
+    assert.equal(done.status, 0, done.stderr);
+    const file = done.stdout.trim().split(", by ")[1];
+    const state = l.env.CHECKOUTS_STATE;
+    const keeper = spawn(
+      BIN,
+      ["--state", state, "--mount", l.env.CHECKOUTS_DIR, "serve", "keep"],
+      {
+        env: s.env,
+        stdio: "ignore",
+      },
+    );
+    l.cleanup.push(() => keeper.kill("SIGKILL"));
+    const ended = new Promise((done) => keeper.on("exit", done));
+    await until("the watcher started no server", () => running(l));
+    rmSync(state, { recursive: true, force: true });
+    assert.equal(await ended, 0);
+    await gone("still running without a state folder", state);
+    assert.ok(!existsSync(file), "the system would start it again");
+    assert.match(s.told().join("\n"), tool === "launchctl" ? /^bootout /m : /--user stop /);
+    // Started once more, as a system that had not forgotten it would.
+    const again = spawnSync(BIN, ["--state", state, "serve", "keep"], { env: s.env });
+    assert.equal(again.status, 0);
+    assert.ok(!existsSync(state), "made anew");
+  });
 }
 
 for (const how of ["is killed", "is restarted"]) {
