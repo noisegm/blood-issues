@@ -79,7 +79,8 @@ what we use `ovnfs` for.
 - **Removing a checkout** checks the reviewed tree under the checkout
   lock. A changed index, directory, file or deletion log invalidates the
   review. Blood updates its generated remote sections under a lock and
-  uses Git for edited configurations. Removal detaches the view and
+  uses Git for edited configurations. Those remotes are in `.git/checkout-remotes`,
+  since `ovnfs` rewrites its `.git/ovnfs-remotes` without what others add. Removal detaches the view and
   secures retained history before returning. Disposable trees are renamed
   to unique `.removed-*` names for background deletion. A failed launch
   falls back to synchronous cleanup. Disk space can lag command return.
