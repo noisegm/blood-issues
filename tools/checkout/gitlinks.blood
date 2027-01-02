@@ -5,7 +5,10 @@ namespace checkout
 // `ovnfs.source` in its own config, and the folder's hooks where asked for.
 
 /// The remotes are in a file of their own, which the repository includes.
-priv const REMOTES: str = "ovnfs-remotes"
+priv const REMOTES: str = "checkout-remotes"
+/// Where `ovnfs` has its own, as earlier builds of ours had. It writes that
+/// file anew for each checkout that opens or goes, without what others put in.
+priv const OVNFS_REMOTES: str = "ovnfs-remotes"
 
 priv fn config_set(file: str, key: str, value: str) needs { Disk } fails { Refused } {
     if ask(".", ["config", "--file", file.clone(), "--replace-all", key.clone(), value.clone()])? is .None { fail Refused { why: "cannot write $key to $file" } }
@@ -17,20 +20,25 @@ priv fn common_dir(source: str) -> Option<str> needs { Disk } fails { Refused } 
     .Some(std.text.trim(found))
 }
 
-/// Accept only the literal booleans written by git init. The checkout
-/// remote include has no carried settings when entirely generated. Let Git parse any other config.
+/// Accept only the literal booleans written by git init. The includes of
+/// checkout remotes have no carried settings when they hold nothing else. Let
+/// Git parse any other config.
 pub fn plain_core(common: str) -> Option<str> needs { Disk } {
-    let .Ok(raw) = try read(std.path.join(common, "config")) else { return .None }
-    let text = raw.clone()
-    let include = "\n[include]\n\tpath = ovnfs-remotes\n"
-    if text.ends_with(include) {
-        let .Ok(file) = try read(std.path.join(common, REMOTES)) else { return .None }
-        if !generated_remotes(file) { return .None }
-        text = text[0..text.len()-include.len()].clone()
-    }
+    let .Ok(text) = try read(std.path.join(common, "config")) else { return .None }
     if !text.starts_with("[core]\n") { return .None }
     let lines = ""
+    let including = false
     for line in std.text.lines(text[7..text.len()]) {
+        if line == "[include]" { including = true; continue }
+        if including {
+            if line != "\tpath = $REMOTES" && line != "\tpath = $OVNFS_REMOTES" { return .None }
+            let file = std.path.join(common, line[8..line.len()].clone())
+            // Git passes over an include that is not there.
+            if kind_of(file).is_none() { continue }
+            let .Ok(remotes) = try read(file) else { return .None }
+            if !only_remotes(remotes) { return .None }
+            continue
+        }
         if line == "\trepositoryformatversion = 0" || line == "\tbare = false" { continue }
         let pair = std.text.split(line, " = ")
         if pair.len() != 2 || !(pair[1] == "true" || pair[1] == "false") { return .None }
@@ -38,6 +46,34 @@ pub fn plain_core(common: str) -> Option<str> needs { Disk } {
         lines.push("$line\n")
     }
     .Some(lines)
+}
+
+/// Whether a file has no settings but those of checkout remotes, whoever wrote
+/// them and with whatever fields. None of those is carried.
+priv fn only_remotes(text: str) -> bool {
+    let prefix = "[remote \"ovnfs/"
+    let inside = false
+    for line in std.text.lines(text) {
+        let t = std.text.trim(line)
+        if t.is_empty() || t.starts_with("#") || t.starts_with(";") { continue }
+        // The value goes on in the next line.
+        if t.ends_with("\\") { return false }
+        if t.starts_with("[") {
+            if !t.starts_with(prefix) || !t.ends_with("\"]") || t.len() <= prefix.len()+2 || !is_name(t[prefix.len()..t.len()-2].clone()) { return false }
+            inside = true
+        } else if !inside { return false }
+    }
+    true
+}
+
+/// Whether a config has the include of `file` the way Git writes it.
+priv fn includes(text: str, file: str) -> bool {
+    let inside = false
+    for line in std.text.lines(text) {
+        if line.starts_with("[") { inside = line == "[include]" }
+        else if inside && line == "\tpath = $file" { return true }
+    }
+    false
 }
 
 /// Copies the folder's own Git settings, as they are now, into the checkout's:
@@ -179,7 +215,7 @@ pub fn Places.link_git(p: Places, r: Record, common_path: str = "") needs { Disk
     // nontrivial configurations, including mixed case and quoted paths.
     let needs_query = true
     if (try read(source_config)) is .Ok(text) {
-        if text.contains("\n[include]\n\tpath = ovnfs-remotes\n") { return }
+        if includes(text, REMOTES) { return }
         needs_query = std.text.lower(text).contains("include")
     }
     let included = if needs_query { ask(r.source, ["config", "--local", "--get-all", "include.path"])? ?? "" } else { "" }
@@ -188,25 +224,34 @@ pub fn Places.link_git(p: Places, r: Record, common_path: str = "") needs { Disk
     }
 }
 
+/// Takes the remote of `r` out of one file, if it is there.
+priv fn drop_remote(file: str, r: Record) -> bool needs { Disk } fails { Refused } {
+    let .Ok(text) = try read(file) else { return false }
+    if !text.contains("[remote \"ovnfs/${r.name}\"]") { return false }
+    let section = remote_section(r.name, r.path)
+    if kind_of(file) is .Some(.File) && text.contains(section) && generated_remotes(text) {
+        write(file, text.replace(section, ""))?
+        return true
+    }
+    let url = ask(".", ["config", "--file", file.clone(), "--get", "remote.ovnfs/${r.name}.url"])? ?? return false
+    // `ovnfs`, or another place of checkouts, may have one of the same name.
+    if std.text.trim(url) != r.path { return false }
+    let _ = ask(".", ["config", "--file", file.clone(), "--remove-section", "remote.ovnfs/${r.name}"])?
+    true
+}
+
 /// Takes the remote of a checkout that goes away out of its folder's
 /// repository, with what was fetched from it.
 pub fn Places.unlink_git(p: Places, r: Record) needs { Disk } fails { Refused } {
     let git = std.path.join(r.source, ".git")
     let common = if kind_of(git) is .Some(.Dir) && kind_of("$git/commondir").is_none() { git.clone() }
         else { common_dir(r.source)? ?? return }
-    let file = std.path.join(common, REMOTES)
-    if kind_of(file).is_none() { return }
     let lock = wait_turn(std.path.join(p.state, "remotes.lock"))?
     defer std.sys.Fs.close_quiet(move lock)
-    let section = remote_section(r.name, r.path)
-    if kind_of(file) is .Some(.File) && (try read(file)) is .Ok(text) && text.contains(section) && generated_remotes(text) {
-        write(file, text.replace(section, ""))?
-    } else {
-        let url = ask(".", ["config", "--file", file.clone(), "--get", "remote.ovnfs/${r.name}.url"])? ?? return
-        // Another place of checkouts may have one of the same name.
-        if std.text.trim(url) != r.path { return }
-        let _ = ask(".", ["config", "--file", file.clone(), "--remove-section", "remote.ovnfs/${r.name}"])?
-    }
+    let ours = drop_remote(std.path.join(common, REMOTES), r)?
+    // A checkout of an earlier build has it there.
+    let earlier = drop_remote(std.path.join(common, OVNFS_REMOTES), r)?
+    if !ours && !earlier { return }
     // Most generated remotes were never fetched. Only skip Git when the
     // files backend has neither the ref nor its log and no packed refs.
     let target = "refs/remotes/ovnfs/${r.name}/HEAD"

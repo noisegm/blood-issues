@@ -42,6 +42,84 @@ test("each checkout is a remote of the folder's repository while it lives", (t) 
   assert.equal(l.git("remote"), "");
 });
 
+// What `ovnfs` 0.13.7 writes, each time one of its checkouts opens or goes.
+const ovnfsRemotes = (...names) =>
+  "# Written by ovnfs: one remote per live checkout of this repository.\n# ovnfs rewrites this file; edits are lost.\n" +
+  names
+    .map((n) => `[remote "ovnfs/${n}"]\n\turl = /nowhere/${n}\n\tfetch = +HEAD:refs/remotes/ovnfs/${n}/HEAD\n\ttagOpt = --no-tags\n\tpruneTags = false\n\tfollowRemoteHEAD = never\n`)
+    .join("");
+
+for (const first of ["ovnfs", "checkout"])
+  test(`ovnfs on the same repository, ${first} first, takes no remote away and starts no more Git`, (t) => {
+    const l = homed(t, { a: "1\n" });
+    const log = join(l.root, "trace");
+    l.env.GIT_TRACE2_EVENT = log;
+    const started = () => {
+      const lines = existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).map(JSON.parse) : [];
+      writeFileSync(log, "");
+      return lines.filter((e) => e.event === "cmd_name").map((e) => e.name).sort();
+    };
+    const include = () => l.git("config", "--add", "include.path", "ovnfs-remotes");
+    if (first === "ovnfs") include();
+    l.ok("new", ".", "--name", "c", "--lazy");
+    if (first === "checkout") include();
+    l.put(".git/ovnfs-remotes", ovnfsRemotes("x"));
+    started();
+    l.ok("new", ".", "--name", "d", "--lazy");
+    assert.deepEqual(started(), ["for-each-ref", "ls-files"]);
+    l.put(".git/ovnfs-remotes", ovnfsRemotes("x", "y"));
+    assert.equal(l.git("remote"), "ovnfs/c\novnfs/d\novnfs/x\novnfs/y");
+    l.git("fetch", "-q", "ovnfs/c");
+    started();
+    l.ok("rm", "d");
+    assert.deepEqual(started(), []);
+    l.ok("rm", "c");
+    assert.equal(l.git("remote"), "ovnfs/x\novnfs/y");
+    assert.equal(l.git("for-each-ref", "refs/remotes/ovnfs"), "");
+    assert.equal(l.has(".git/ovnfs-remotes"), ovnfsRemotes("x", "y"));
+  });
+
+test("a setting put into the file of ovnfs's remotes comes along", (t) => {
+  const l = homed(t, { a: "1\n" });
+  l.git("config", "--add", "include.path", "ovnfs-remotes");
+  l.put(".git/ovnfs-remotes", ovnfsRemotes("x"));
+  l.ok("new", ".", "--name", "c", "--copy");
+  assert.equal(spawnSync("git", ["config", "--local", "core.autocrlf"], { cwd: l.work, env: l.env }).status, 1);
+  l.ok("rm", "c");
+  const put = (text) => {
+    l.put(".git/ovnfs-remotes", ovnfsRemotes("x") + text);
+    l.ok("new", ".", "--name", "c", "--copy");
+  };
+  put("[core]\n\tautocrlf = input\n");
+  assert.equal(l.in(l.work, "config", "--local", "core.autocrlf"), "input");
+  l.ok("rm", "c");
+  // One file further on.
+  l.put(".git/more", "[user]\n\tname = someone\n");
+  put("[include]\n\tpath = more\n");
+  assert.equal(l.in(l.work, "config", "--local", "user.name"), "someone");
+  l.ok("rm", "c");
+  // A name in capitals is the same section to Git.
+  put("[Core] autocrlf = input\n");
+  assert.equal(l.in(l.work, "config", "--local", "core.autocrlf"), "input");
+});
+
+test("the remote an earlier build put into the file of ovnfs goes with its checkout", (t) => {
+  const l = homed(t, { a: "1\n" });
+  l.ok("new", ".", "--name", "c", "--copy");
+  const theirs = '[remote "ovnfs/x"]\n\turl = "/nowhere/x"\n\tfetch = +HEAD:refs/remotes/ovnfs/x/HEAD\n\ttagOpt = --no-tags\n';
+  l.put(".git/ovnfs-remotes", theirs + l.has(".git/checkout-remotes"));
+  l.put(".git/checkout-remotes", "");
+  l.git("config", "include.path", "ovnfs-remotes");
+  assert.equal(l.git("remote"), "ovnfs/c\novnfs/x");
+  l.ok("rm", "c");
+  assert.equal(l.has(".git/ovnfs-remotes"), theirs);
+  // One of ovnfs that has the same name is not ours to take away.
+  l.ok("new", ".", "--name", "c", "--copy");
+  l.put(".git/ovnfs-remotes", ovnfsRemotes("c"));
+  l.ok("rm", "c");
+  assert.equal(l.has(".git/ovnfs-remotes"), ovnfsRemotes("c"));
+});
+
 test("the folder's hooks run in a checkout only where asked for", (t) => {
   const l = homed(t, { a: "1\n" });
   l.put(".git/hooks/pre-commit", '#!/bin/sh\necho ran >>"$HOME/hooks"\n');
