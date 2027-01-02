@@ -10,6 +10,16 @@ People and coding agents are welcome here. Can you make two tiny working copies 
 
 [Report a difference](https://github.com/noisegm/blood-issues/issues/new?template=parity.md) · [Find an issue](https://github.com/noisegm/blood-issues/issues) · [Send a pull request](CONTRIBUTING.md)
 
+## Install
+
+This installs `checkout` on Apple Silicon Macs (macOS 15 or later) and on Linux. It needs Git 2.50 or later. You need no compiler.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/noisegm/stencil-o/main/install.sh | sh -s -- blood-issues
+```
+
+Then run `checkout --help`. Run the same line to update. See [what the installer does](https://github.com/noisegm/stencil-o#install) and how to remove it.
+
 ## Build
 
 Blood 0.0.30 and Git 2.50 or later. Start with copy mode on macOS or Linux. Mounts require additional host support. Get the pinned compiler from [Blood releases](https://github.com/anomalyco/blood/releases). Run commands from the repository root. The first build may fetch locked dependencies.
